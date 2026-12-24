@@ -1,6 +1,6 @@
 # AutoCAD 导出 GLB 实现文档
 
-本文面向维护导出器的工程师，说明 `AutoCadGltfExporter` 如何把 DWG 图元转换为 glTF 2.0 Binary 文件。核心代码位于 `src/AutoCadGltfExporter` 和 `src/Shared`。
+本文跟踪 [DwgExportContext](../src/AutoCadGltfExporter/Export/DwgExportContext.cs) 如何将可见的 DWG 实体交给 [GltfBuilder](../src/Shared/GltfBuilder.cs)。构建、安装和验收见 [AutoCAD 规格](../specs/autocad-export.md)，文件字段见 [GLB 契约](../specs/glb-contract.md)。
 
 ## 1. 导出入口
 
@@ -79,17 +79,17 @@ GltfRoot
 - `accessors`：typed view 列表。accessor 描述二进制数据的组件类型、元素数量、向量类型和可选包围范围。
 - `bufferViews`：二进制切片列表。bufferView 指向 `buffers[0]` 中的一段连续字节。
 - `buffers`：二进制 buffer 列表。GLB 输出中只有一个 buffer，即 BIN chunk。
-- `extensionsUsed`、`extensionsRequired`：启用 Draco 时写入 `KHR_draco_mesh_compression`。
+- `extensionsUsed`、`extensionsRequired` 在写入压缩三角面时声明 `KHR_draco_mesh_compression`。纯线 DWG 即使勾选 Draco 也不会产生该声明。
 - `extras`：非标准扩展信息。根对象保存来源和单位；图层 node 和块实例 node 保存 CAD 属性。
 
 ### 2.2 AutoCAD 场景结构
 
-AutoCAD 导出不是一实体一 node，而是优先按图层聚合：
+AutoCAD 导出优先按图层聚合。
 
 - `scenes[0].nodes` 保存所有图层 node 的索引。
 - 每个图层 node 名称形如 `layer_0`、`layer_Walls`，通常绑定一个图层 mesh。
 - 图层 mesh 内可以同时包含三角面 primitive 和线 primitive。
-- 普通实体的属性不会各自生成 node，而是集中写入图层 node 的 `extras.entities`。
+- 开启属性时，普通实体的属性集中写入图层 node 的 `extras.entities`。
 - 可复用块参照会单独生成 child node，并挂到当前图层 node 的 `children`。
 - 块实例 node 通过 `mesh` 引用缓存的块模板 mesh，并通过 `matrix` 保存插入变换。
 
@@ -162,8 +162,7 @@ CAD 当前不写 `TEXCOORD_0`，因为导出逻辑没有从 DWG 实体构造逐�
       "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 0, 2, 1],
       "extras": {
         "handle": "2A1",
-        "layer": "Walls",
-        "entityType": "BlockReference"
+        "layer": "Walls"
       }
     }
   ],
@@ -247,7 +246,7 @@ CAD 当前不写 `TEXCOORD_0`，因为导出逻辑没有从 DWG 实体构造逐�
 
 ## 4. 图元如何变成 glTF
 
-AutoCAD 导出不是一实体一 node。当前实现按图层聚合，最终通常是一个图层 node 绑定一个图层 mesh，图层 mesh 内按材质拆成多个 primitive。块参照如果可复用，会作为图层 node 的 child node 写入。
+每个图层节点可绑定一个按材质分组的 mesh，也可包含复用块模板的子节点。
 
 `LayerBucket` 到 glTF 的映射如下：
 
@@ -471,7 +470,7 @@ roughnessFactor = 0.8
 - `layerColor`：图层 RGB。
 - `entities`：当 `IncludeProperties = true` 时写入该图层下的实体属性数组。
 
-块实例 node 的 `extras` 由 `DwgPropertyCollector.Collect(...)` 创建，并在写入图层 child 时补充 `layer`。
+块实例的 `extras` 由 `DwgPropertyCollector.Collect(...)` 创建，挂到图层节点时更新有效 `layer`。当前实现直接采集块实例属性。核对 `IncludeProperties` 时，应分别检查图层实体数组和块实例字段。
 
 实体属性包括：
 
@@ -546,7 +545,7 @@ Draco 三角面 primitive 的构造过程：
 6. `AddShadowAccessor(...)` 保留解码后 accessor 的 `count/type/componentType/min/max`，用于符合 glTF 扩展结构。
 7. `extensionsUsed` 和 `extensionsRequired` 都声明 `KHR_draco_mesh_compression`。
 
-`WriteGlb(path)` 最终写出：
+`DwgExportContext.WriteGlb` 当前直接调用 `GltfBuilder.WriteGlb(path)` 写入目标文件。写入中断可能留下不完整文件，需按[共通验收](../specs/overview.md#共通验收)单独验证。文件结构如下。
 
 1. GLB header。
 2. JSON chunk。
@@ -557,7 +556,7 @@ JSON 描述 scene、nodes、meshes、materials、accessors、bufferViews、buffe
 ## 9. 限制与注意事项
 
 - CAD 导出只遍历 ModelSpace，不导出 paper space。
-- 当前主结构按图层聚合，普通实体不会一实体一 node；实体级属性集中写入图层 node 的 `extras.entities`。
+- 普通实体按图层聚合，开启属性后通过图层节点的 `extras.entities` 查询。
 - `WorldDraw` 捕获依赖 AutoCAD 的显示离散结果，`FACETRES` 会影响曲面三角化质量。
 - `Shell` 中的 hole loop 当前跳过，复杂带洞面可能需要后续增强。
 - 块复用只在块内容不依赖插入颜色/图层时启用，否则展开以保证显示颜色正确。

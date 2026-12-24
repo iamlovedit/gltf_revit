@@ -1,31 +1,15 @@
 # Revit 导出 GLB 实现文档
 
-本文面向维护导出器的工程师，说明 `RevitGltfExporter` 如何把 Revit 图元转换为 glTF 2.0 Binary 文件。核心代码位于 `src/RevitGltfExporter/RevitGltfExporter` 和 `src/Shared`。
+本文跟踪当前参与编译的 [Revit 宿主项目](../src/RevitGltfExporter/RevitGltfExporter/RevitGltfExporter.csproj)。支持年份、框架和验收条件见 [Revit 规格](../specs/revit-export.md)，文件字段见 [GLB 契约](../specs/glb-contract.md)。
 
 ## 1. 导出入口
 
-入口命令是 `Commands/ExportGlbCommand.cs` 中的 `ExportGlbCommand.Execute`。
+1. [ExportGlbCommand.Execute](../src/RevitGltfExporter/RevitGltfExporter/Commands/ExportGlbCommand.cs) 取得活动文档，检查 `View3D`，依次打开选项窗口和保存对话框。
+2. 命令用 [RevitExportContext](../src/RevitGltfExporter/Adapters/RevitExportContext.cs) 创建 `CustomExporter`，设置 `IncludeGeometricObjects = true` 和 `ShouldStopOnError = false`，遍历当前三维视图。
+3. 适配器从回调中采集 `Elements` 和 `Materials`。遍历结束后，命令将它们和选项、宿主年份、输出路径传给 [RevitExportWriter.Write](../src/RevitGltfExporter/Core/RevitExportWriter.cs)。
+4. 写入器调用 [GltfBuilder](../src/Shared/GltfBuilder.cs) 构建 GLB，经 `WriteGlbAtomically` 写入目标路径。
 
-执行流程：
-
-1. 获取当前 `UIDocument` 和 `Document`。
-2. 要求当前视图必须是 `View3D`，否则取消导出。
-3. 弹出 `ExportOptionsWindow`，目前选项包括 `EnableDraco`、`DracoCompressionLevel`、`IncludeProperties`。
-4. 弹出 `SaveFileDialog` 获取 `.glb` 输出路径。
-5. 创建 `GlbExportContext`。
-6. 创建 Revit `CustomExporter`，设置 `IncludeGeometricObjects = true`、`ShouldStopOnError = false`。
-7. 调用 `exporter.Export(view)` 遍历当前 3D 视图的渲染几何。
-8. 调用 `context.WriteGlb(outputPath)` 写出 GLB。
-
-整体数据流：
-
-```text
-Revit 3D View
-  -> CustomExporter
-  -> GlbExportContext callbacks
-  -> GltfBuilder logical glTF + binary buffer
-  -> .glb
-```
+调试回调时在 `Adapters/` 下设置断点。宿主项目中保留的 `Export/GlbExportContext.cs` 未列入当前项目的编译项。
 
 ## 2. glTF 和 GLB 数据结构
 
@@ -74,7 +58,7 @@ GltfRoot
 - `accessors`：typed view 列表。accessor 描述二进制数据的组件类型、元素数量、向量类型和可选包围范围。
 - `bufferViews`：二进制切片列表。bufferView 指向 `buffers[0]` 中的一段连续字节。
 - `buffers`：二进制 buffer 列表。GLB 输出中只有一个 buffer，即 BIN chunk。
-- `extensionsUsed`、`extensionsRequired`：启用 Draco 时写入 `KHR_draco_mesh_compression`。
+- `extensionsUsed`、`extensionsRequired`：存在压缩 primitive 时写入 `KHR_draco_mesh_compression`。
 - `extras`：非标准扩展信息。当前用于保存导出来源、单位和 Revit 图元属性。
 
 ### 2.2 scene、node、mesh、primitive
@@ -92,7 +76,7 @@ GltfRoot
 
 `GltfNode` 是场景中的对象实例。当前 Revit node 主要包含：
 
-- `name`：由 Revit category、element name 和 element id 组成。
+- `name`：由类别和元素名称组成，标识符单独存入 `extras.elementId`。
 - `mesh`：引用 `meshes` 数组中的一个 mesh。
 - `extras`：保存 `elementId`、`category`、`family`、`type` 和可选参数。
 
@@ -146,10 +130,10 @@ List<float>/List<int>
 {
   "nodes": [
     {
-      "name": "Walls_Basic Wall_12345",
+      "name": "Walls_Basic Wall",
       "mesh": 0,
       "extras": {
-        "elementId": 12345,
+        "elementId": "12345",
         "category": "Walls",
         "type": "Basic Wall"
       }
@@ -194,41 +178,17 @@ List<float>/List<int>
 
 ## 3. 图元如何变成 glTF Mesh
 
-Revit 导出不直接读取 `Element.Geometry`，而是通过 `CustomExporter` 接收 Revit 渲染管线已经三角化后的几何。`GlbExportContext` 实现 `IExportContext`，主要处理以下回调：
+`RevitExportContext` 实现 `IExportContext`，通过 `CustomExporter` 接收已三角化的几何。[中间模型](../src/RevitGltfExporter/Core/RevitExportModels.cs)只包含普通数据，Core 无需引用 Revit API。
 
-- `OnElementBegin`：开始一个 Revit 图元。
-- `OnMaterial`：记录当前渲染材质。
-- `OnPolymesh`：接收当前材质下的三角网格。
-- `OnElementEnd`：把收集到的三角网格写成 glTF accessor、bufferView、primitive、mesh 和 node。
-- `OnInstanceBegin/OnInstanceEnd`、`OnLinkBegin/OnLinkEnd`：维护嵌套实例和链接模型的变换矩阵栈。
+### 3.1 图元与变换
 
-### 3.1 ElementState
-
-`OnElementBegin(ElementId elementId)` 会创建当前图元状态：
-
-```text
-ElementState
-  Element
-  ElementId
-  Primitives: Dictionary<materialIndex, PrimitiveBucket>
-```
-
-`PrimitiveBucket` 是真正的几何缓存：
-
-```text
-Positions: float[] packed as x,y,z
-Normals:   float[] packed as x,y,z
-Uvs:       float[] packed as u,v
-Indices:   int[] triangle indices
-```
-
-按材质拆 bucket 的原因是 glTF 的一个 `primitive` 只能绑定一个 material。一个 Revit 图元如果有多个材质，最终会生成一个 glTF mesh，mesh 内含多个 primitive。
+- `OnElementBegin` 创建 `RevitElementData`，记录标识、名称和属性。
+- `OnInstanceBegin/End` 和 `OnLinkBegin/End` 维护嵌套实例与链接模型的累积变换栈。
+- `OnElementEnd` 将包含 primitive 的图元加入 `Elements`，随后清空当前图元。GLB 节点在导出遍历结束后统一创建。
 
 ### 3.2 材质切换
 
-`OnMaterial(MaterialNode node)` 调用 `MaterialCollector.GetOrCreate(...)`，把 Revit 材质转换为 glTF material index，并赋值给 `_currentMaterialIndex`。
-
-后续的 `OnPolymesh` 会把几何写入当前材质对应的 `PrimitiveBucket`。
+`OnMaterial` 根据材质键复用或新增 `RevitMaterialData`，将索引保存到 `_currentMaterial`。`OnPolymesh` 在当前图元的 `Primitives` 中按 `MaterialIndex` 查找或创建 `RevitPrimitiveData`，每组几何只绑定一种材质。
 
 ### 3.3 PolymeshTopology 转顶点和索引
 
@@ -237,7 +197,7 @@ Indices:   int[] triangle indices
 处理逻辑：
 
 1. 如果当前没有图元或没有材质，直接跳过。
-2. 根据 `_currentMaterialIndex` 取得当前材质 bucket。
+2. 按 `_currentMaterial` 取得对应的几何分组。
 3. 从变换栈取当前实例/链接累积变换 `xf`。
 4. 读取 `polymesh.GetPoints()`、`GetNormals()`、`GetUVs()`、`GetFacets()`。
 5. 把每个 Revit 顶点变换到世界坐标，再转换为 glTF 坐标。
@@ -258,38 +218,21 @@ normal:   (X, Y, Z) -> (X, Z, -Y)
 - 点坐标先执行 `xf.OfPoint(pts[i])`，再做英尺到米和轴转换。
 - 法线先执行 `xf.OfVector(normals[ni]).Normalize()`，再做轴转换，不做长度缩放。
 - 如果 Revit 返回的 UV 数量和点数量一致，则写入 `TEXCOORD_0`。
-- facet 索引使用当前 bucket 的 `baseIndex` 做偏移，保证多个 polymesh 可以追加到同一个 primitive bucket。
+- facet 索引使用当前分组的 `baseIndex` 做偏移，保证多个 polymesh 可以追加到同一个 primitive。
 
-法线数量不一定和点数量一致。当前实现如果 `normals.Count == pts.Count` 就按顶点取法线，否则使用第一个 normal 作为回退。
+法线数量不一定和点数量一致。当前实现如果 `normals.Count == pts.Count` 就按顶点取法线，否则使用第一个可用法线。没有法线时使用 `XYZ.BasisZ`。
 
-### 3.4 Element 结束时生成 glTF node
+### 3.4 从中间模型创建节点
 
-`OnElementEnd(ElementId elementId)` 会把当前 `ElementState` 写入 glTF：
+`RevitExportWriter.Write` 遍历图元，为每组非空几何计算位置范围并生成普通或压缩 primitive。同一图元的 primitive 放入一个 mesh，节点引用该 mesh 并附带 `extras`。各字段的写入位置如下。
 
-1. 遍历每个材质 bucket。
-2. 对 `Positions` 计算 `min/max`，用于 glTF accessor 的包围信息。
-3. 如果 `EnableDraco = false`：
-   - `Positions` 写成 `POSITION` accessor，类型 `VEC3/FLOAT`。
-   - `Normals` 写成 `NORMAL` accessor，类型 `VEC3/FLOAT`。
-   - `Indices` 写成 index accessor，类型 `SCALAR/UNSIGNED_INT`。
-   - 如果有 UV，写成 `TEXCOORD_0` accessor，类型 `VEC2/FLOAT`。
-4. 如果 `EnableDraco = true`：
-   - 调用 `GltfBuilder.AddDracoPrimitive(...)`。
-   - 顶点、法线、UV、索引由 `draco_encoder.dll` 编码成一个压缩 bufferView。
-   - primitive 写入 `KHR_draco_mesh_compression` 扩展。
-5. 创建 `GltfMesh`，每个材质 bucket 生成一个 `GltfPrimitive`。
-6. 创建 `GltfNode`，设置 `Mesh = meshIdx` 和 `Extras`。
-7. 调用 `_builder.AddNode(node)`。
-
-`PrimitiveBucket` 到 glTF primitive 的字段映射如下：
-
-| `PrimitiveBucket` 数据 | glTF 写入位置 | accessor 形态 |
+| `RevitPrimitiveData` 数据 | glTF 写入位置 | accessor 形态 |
 | --- | --- | --- |
 | `Positions` | `primitive.attributes["POSITION"]` | `VEC3 / FLOAT`，写入 `min/max` |
 | `Normals` | `primitive.attributes["NORMAL"]` | `VEC3 / FLOAT` |
 | `Uvs` | `primitive.attributes["TEXCOORD_0"]` | `VEC2 / FLOAT` |
 | `Indices` | `primitive.indices` | `SCALAR / UNSIGNED_INT` |
-| dictionary key `materialIndex` | `primitive.material` | 引用 `materials[materialIndex]` |
+| `MaterialIndex` | `primitive.material` | 经材质索引表映射到 `materials` |
 
 未压缩时，每个 accessor 都引用一个真实 bufferView；bufferView 再指向 GLB BIN chunk 中的实际字节。启用 Draco 时，primitive 的顶点、法线、UV 和索引会先进入 Draco encoder，压缩结果写成一个无 `target` 的 bufferView；`POSITION`、`NORMAL`、`TEXCOORD_0` 和 `indices` 仍会保留 accessor，但这些 accessor 不包含 `bufferView`，它们只描述解码后的数据数量和类型。
 
@@ -297,7 +240,7 @@ Revit 当前实现是一图元一 node，不做 FamilyInstance 级别的 mesh �
 
 ## 4. 材质转换
 
-`Export/MaterialCollector.cs` 负责把 Revit 材质转换为共享的 `MaterialBuilder` 输入。
+`RevitExportContext.OnMaterial` 在适配层采集材质，`RevitExportWriter` 将其转换为共享层的 `GltfMaterial`。
 
 有真实 `MaterialId` 时：
 
@@ -310,7 +253,7 @@ Revit 当前实现是一图元一 node，不做 FamilyInstance 级别的 mesh �
 
 没有有效材质时使用 Revit 渲染节点提供的 fallback color 和 transparency，创建默认材质。
 
-最终 `MaterialBuilder` 写出的 glTF material 使用 `pbrMetallicRoughness.baseColorFactor`、`metallicFactor`、`roughnessFactor`。当 alpha 小于 1 时设置 `alphaMode = "BLEND"`，材质默认 `doubleSided = true`。
+最终 `RevitExportWriter` 写出的 glTF material 使用 `pbrMetallicRoughness.baseColorFactor`、`metallicFactor`、`roughnessFactor`。当 alpha 小于 0.999 时设置 `alphaMode = "BLEND"`，材质默认 `doubleSided = true`。
 
 ## 5. 属性写入 extras
 
@@ -320,24 +263,16 @@ Revit 当前实现是一图元一 node，不做 FamilyInstance 级别的 mesh �
 {
   "schemaVersion": "1.0.0",
   "source": "Revit",
+  "sourceVersion": "2025",
   "unit": "meter"
 }
 ```
 
-每个 Revit 图元 node 的 `extras` 由 `BuildNodeExtras` 创建：
+适配器调用 [RevitApiVersion.ElementIdToString](../src/RevitGltfExporter/Adapters/RevitApiVersion.cs) 将 `Value` 或 `IntegerValue` 写成十进制字符串。这个规则同时适用于节点 `elementId` 和 `StorageType.ElementId` 类型的参数。
 
-- `elementId`：Revit `ElementId.IntegerValue`。
-- `category`：`Element.Category.Name`。
-- `family`：`FamilyInstance.Symbol.FamilyName`，仅族实例有。
-- `type`：族类型名或元素名。
-- `parameters`：当 `IncludeProperties = true` 时写入。
+`RevitExportWriter` 保留 `elementId`，按可用性写入 `category`、`family`、`type`。勾选属性时，[RevitPropertyCollector](../src/RevitGltfExporter/Adapters/RevitPropertyCollector.cs) 按参数名建立字典，写入 `parameters`。
 
-`PropertyCollector.Collect(element)` 遍历 `element.Parameters`：
-
-- `String` -> `AsString()`。
-- `Integer` -> `AsInteger()`。
-- `Double` -> 使用 `UnitUtils.ConvertFromInternalUnits(...)` 尝试转成显示单位或 SI 语义值。
-- `ElementId` -> `IntegerValue`。
+双精度参数需重点核对。当前 `ConvertDouble` 使用参数单位，异常时返回原值。验收时须对照 [Revit 导出行为](../specs/revit-export.md#导出行为)检查转换结果，尤其是项目显示单位与规范单位不同的情况。
 
 ## 6. GLB 写入机制
 
@@ -365,10 +300,10 @@ float/int arrays
 
 普通三角面 primitive 的构造过程：
 
-1. `AddFloat3Accessor(bucket.Positions, min, max, GltfTarget.ArrayBuffer)` 把 position 写入 BIN chunk，创建 `POSITION` accessor。
-2. `AddFloat3Accessor(bucket.Normals, null, null, GltfTarget.ArrayBuffer)` 创建 `NORMAL` accessor。
-3. `AddIndexAccessor(bucket.Indices)` 创建 index accessor，bufferView 的 `target = ELEMENT_ARRAY_BUFFER`。
-4. 如果存在 UV，`AddFloat2Accessor(bucket.Uvs, GltfTarget.ArrayBuffer)` 创建 `TEXCOORD_0` accessor。
+1. `AddFloat3Accessor(primitive.Positions, min, max, GltfTarget.ArrayBuffer)` 把 position 写入 BIN chunk，创建 `POSITION` accessor。
+2. `AddFloat3Accessor(primitive.Normals, null, null, GltfTarget.ArrayBuffer)` 创建 `NORMAL` accessor。
+3. `AddIndexAccessor(primitive.Indices)` 创建 index accessor，bufferView 的 `target = ELEMENT_ARRAY_BUFFER`。
+4. 如果存在 UV，`AddFloat2Accessor(primitive.Uvs, GltfTarget.ArrayBuffer)` 创建 `TEXCOORD_0` accessor。
 5. `GltfPrimitive.Attributes` 保存属性名到 accessor index 的映射，`GltfPrimitive.Indices` 保存索引 accessor index。
 
 Draco 三角面 primitive 的构造过程：
@@ -380,7 +315,7 @@ Draco 三角面 primitive 的构造过程：
 5. `AddShadowAccessor(...)` 仍为 `POSITION`、`NORMAL`、`TEXCOORD_0` 和 `indices` 创建 accessor，用来描述解码后的 `count/type/componentType/min/max`，但这些 accessor 没有 `bufferView`。
 6. `extensionsUsed` 和 `extensionsRequired` 都声明 `KHR_draco_mesh_compression`。
 
-`WriteGlb(path)` 写文件时：
+Revit 由 `WriteGlbAtomically` 在目标目录创建临时文件。`WriteGlb` 按以下顺序写入，完成后再替换或移动到目标路径，并清理残留的临时文件。
 
 1. BIN chunk 补齐到 4 字节。
 2. 写入 `buffers[0].byteLength`。

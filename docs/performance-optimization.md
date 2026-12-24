@@ -1,6 +1,6 @@
 # Revit GLB Viewer 性能优化方案
 
-> 本文档面向 `RevitGltfExporter` + `web-viewer` 双端，系统性梳理大模型浏览的性能优化路径。三个方案**正交、可叠加**，按 ROI 建议实施顺序：方案1 → 方案2 → 方案3。
+> 本文讨论 Revit 导出和 Web 查看器的优化备选方案。示例数据和分阶段目标用于评估方案。当前行为以 [GLB 契约](../specs/glb-contract.md)、[Draco 规格](../specs/draco.md)和 [Viewer 规格](../specs/frontend.md)为准。对比测试见[性能回归](../development.md#性能回归)。
 
 ---
 
@@ -192,9 +192,10 @@ Meshopt 的 wasm 只有 50KB，同步加载也没压力。解码在主线程跑�
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 
 const dracoLoader = new DRACOLoader();
-dracoLoader.setDecoderPath('/draco/');           // 放 src/web-viewer/public/draco/
-dracoLoader.setDecoderConfig({ type: 'js' });    // 或 'wasm'
-dracoLoader.preload();                            // 提前加载 wasm
+dracoLoader.setDecoderPath('/draco/');
+dracoLoader.setDecoderConfig({ type: 'wasm' });
+dracoLoader.setWorkerLimit(Math.max(1, Math.min(4, navigator.hardwareConcurrency ?? 2)));
+dracoLoader.preload();
 
 loader.setDRACOLoader(dracoLoader);
 ```
@@ -214,17 +215,17 @@ loader.setKTX2Loader(ktx2Loader);
 
 必须在 renderer 创建后调用 `detectSupport`，才能选对 transcode 目标格式。
 
-### 2.7 Revit 插件端的 Draco 集成（如果选 Draco 路线）
+### 2.7 导出端的 Draco 集成
 
-项目通过 `src/draco_encoder_wrapper` 构建固定版本的 Draco（源码由 CMake 下载或通过本地路径提供），说明导出端直接做压缩是备选路径。关键考虑：
+两个插件已通过 [DracoNative](../src/Shared/DracoNative.cs) 调用原生库，按三角面 primitive 编码。若评估额外的离线后处理，需同时比较导出耗时、最终体积和拾取属性是否完整。
 
-- **编码耗时**：Draco 编码比解码慢得多，10 万构件的模型编码可能几分钟。建议**导出时不压缩，走 gltf-transform 后处理**。
+- **编码耗时**可对照插件内压缩与普通导出后运行 `gltf-transform` 两条路径，分别记录各阶段耗时。
 - **参数权衡**：`--cl 7 --qp 14 --qn 10`（压缩等级 7 / position 量化 14 bit / normal 10 bit）是 BIM 场景的合理起点。
 - **per-mesh 压缩 vs 全局压缩**：glTF 的 Draco 是按 primitive 压缩的，小 mesh 压缩效率差。先做方案 1 的 instance 合并、再压缩，效果更好。
 
 ### 2.8 常见坑
 
-1. **Draco wasm 路径错误**：`public/draco/` 下要同时放 `draco_decoder.wasm` 和 `draco_decoder.js` 和 `draco_wasm_wrapper.js`。缺一个就 fallback 到 JS 解码，慢 5x。
+1. **Draco WASM 路径错误**时，检查 [Vite 静态复制配置](../src/web-viewer/vite.config.ts)和部署后的 `/draco/draco_decoder.wasm`、`/draco/draco_wasm_wrapper.js` 是否可访问。
 
 2. **量化后 BVH 需重建**：如果用了 `three-mesh-bvh` 做拾取加速，量化改变了 vertex data 的精度，BVH 要在解码后重建，不能预构。
 
@@ -514,7 +515,7 @@ BIM 场景建议**不重复**，按构件 elementId 归属决定归哪个 tile�
 ### 4.2 实施路线（建议分阶段）
 
 #### 阶段 1：测基线 + 方案 2 压缩（1-2 周，ROI 最高）
-- [ ] Viewer 加性能 HUD（draw calls / triangles / FPS / 内存）
+- [ ] 在现有性能浮层（Draw Call、三角形数、帧耗时、FPS）基础上评估内存占用
 - [ ] Node.js 管道：gltf-transform optimize + quantize + meshopt
 - [ ] Viewer 接入 `MeshoptDecoder`
 - [ ] Revit 导出后自动触发压缩管道（或 CI）

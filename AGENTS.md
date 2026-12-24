@@ -2,21 +2,25 @@
 
 ## Project Structure & Module Organization
 
-- `src/RevitGltfExporter/` contains the Revit 2019 x64 plug-in; export callbacks and collectors are under `Export/`.
-- `src/AutoCadGltfExporter/` contains the AutoCAD 2020–2024 plug-in, with bundle metadata under `Bundle/`.
-- `src/Shared/` holds the common .NET Framework 4.8 GLB schema, builders, options, and Draco interop used by both plug-ins.
+- `src/RevitGltfExporter/` contains the x64 plug-in for the [supported Revit versions](specs/revit-export.md#版本支持矩阵). Host commands and UI live under `RevitGltfExporter/`, API callbacks and collectors under `Adapters/`, and host-independent export logic under `Core/`.
+- `src/AutoCadGltfExporter/` contains the [AutoCAD plug-in](specs/autocad-export.md), with bundle metadata under `Bundle/`.
+- `src/Shared/` targets the framework of the calling plug-in and holds the [GLB schema](specs/glb-contract.md), builders, options, and Draco interop.
 - `src/draco_encoder_wrapper/` builds the native `draco_encoder.dll`; CMake fetches the pinned Draco source archive, while `-DracoSourceDir` supports offline builds.
 - `src/web-viewer/` is the Vite + React + TypeScript + three.js viewer (`src/viewer/` contains viewer features). `docs/` contains implementation and performance notes; `scripts/` contains installation automation.
 
 ## Build, Test, and Development Commands
 
-Run from the repository root in PowerShell (Windows, Visual Studio/MSBuild, CMake, and pnpm 9 are expected):
+Run from the repository root in PowerShell. See the [build guide](README.md) for prerequisites and choose the Revit configuration from the [version matrix](specs/revit-export.md#版本支持矩阵).
 
 ```powershell
+New-Item -ItemType Directory -Path .\output -Force | Out-Null
 powershell -ExecutionPolicy Bypass -File .\src\draco_encoder_wrapper\build.ps1 -Config Release
-msbuild .\src\RevitGltfExporter\RevitGltfExporter.slnx /m /p:Configuration=Release /p:Platform=x64
-msbuild .\src\AutoCadGltfExporter\AutoCadGltfExporter.slnx /m /p:Configuration=Release /p:Platform=x64
-cd .\src\web-viewer; pnpm install; pnpm typecheck; pnpm build
+msbuild .\src\RevitGltfExporter\RevitGltfExporter.slnx /restore /m /p:Configuration=Revit2025-Release /p:Platform=x64
+msbuild .\src\AutoCadGltfExporter\AutoCadGltfExporter.slnx /restore /m /p:Configuration=Release /p:Platform=x64
+Set-Location .\src\web-viewer
+pnpm install
+pnpm typecheck
+pnpm build
 ```
 
 Build Draco before either plug-in; outputs are staged in `output/`. Use `pnpm dev` for the viewer at `http://localhost:5173`. `scripts\install-plugins.ps1 -Target Revit|AutoCAD|Both` builds and installs plug-ins (administrator PowerShell may be required).
@@ -35,14 +39,14 @@ Use short, imperative subjects with an optional prefix matching history (`feat:`
 
 ## Configuration & Safety
 
-Do not commit Autodesk SDK binaries, generated plug-in output, model files, or secrets. Pass non-default `RevitInstallPath`/`AutoCadInstallPath` to MSBuild or the installer script instead of changing project defaults; keep `draco_encoder.dll` alongside plug-in assemblies when testing Draco export.
+Do not commit Autodesk SDK binaries, generated plug-in output, model files, or secrets. Pass non-default paths to MSBuild or the installer script without changing project defaults. Local Revit API references require `UseLocalRevitReferences=true` (installer switch `-UseLocalRevitReferences`) with `RevitInstallPath`. For AutoCAD use `AutoCadInstallPath`. Keep `draco_encoder.dll` alongside plug-in assemblies when testing Draco export.
 
 ## Mandatory spec workflow
 
 在分析需求、制定计划、修改代码或编写测试之前，必须：
 
-1. 首先阅读 `specs/README.md`。
-2. 根据 `specs/README.md` 中的索引，阅读与当前任务相关的所有 spec。
+1. 首先阅读 [`specs/README.md`](specs/README.md)。
+2. 按任务索引阅读全部主规格和关联规格。
 3. 如果任务涉及多个模块，必须阅读这些模块对应的全部 spec。
 4. `specs/` 下的文档是实现行为和验收标准的事实来源。
 5. 如果用户要求与 spec 冲突，不要自行猜测或静默忽略 spec，必须指出冲突并请求确认。

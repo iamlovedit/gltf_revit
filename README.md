@@ -2,11 +2,13 @@
 
 🎯 本项目用于将 Revit 或 AutoCAD 模型导出为标准 `.glb` 文件，并在浏览器中查看模型、构件属性和图层信息。
 
+开发前请按[规格索引](specs/README.md)查阅行为和验收要求。源码入口、联调与性能回归见[开发指南](development.md)。
+
 ## ✨ 功能介绍
 
 ### 🏢 Revit GLB 导出器
 
-- 🧭 支持 Revit 2019–2027，导出当前激活的三维视图。
+- 🧭 支持 [Revit 2019–2027](specs/revit-export.md#版本支持矩阵)，导出当前激活的三维视图。
 - 🧱 导出模型几何、材质以及构件层级。
 - 🏷️ 可将构件类别、族、类型和参数写入 glTF `extras`。
 - 🗜️ 可选 Draco 几何压缩，并支持设置压缩等级。
@@ -14,7 +16,7 @@
 
 ### 📐 AutoCAD GLB 导出器
 
-- 🗺️ 支持 AutoCAD 2020–2024，导出当前 DWG 的 ModelSpace 内容。
+- 🗺️ 支持 [AutoCAD 2020–2024](specs/autocad-export.md)，导出当前 DWG 中可见的 ModelSpace 实体。
 - 🧊 支持三维实体、曲面、曲线、文字、标注、填充和块参照等对象。
 - 🏷️ 保留图层、颜色、实体句柄和 XData 等信息。
 - 🔄 根据 DWG 的 `INSUNITS` 转换为米，并将 Z-up 坐标转换为 Y-up。
@@ -54,9 +56,9 @@ AutoCAD 导出的模型会保留图层信息，可以在右侧图层面板中单
 
 | 目录 | 说明 |
 | --- | --- |
-| `src/RevitGltfExporter` | Revit 2019–2027 参数化导出插件 |
-| `src/AutoCadGltfExporter` | AutoCAD 2020–2024 导出插件 |
-| `src/Shared` | 两个导出器共用的 glTF/GLB 构建代码 |
+| `src/RevitGltfExporter` | Revit 参数化宿主项目、API 适配器和导出核心 |
+| `src/AutoCadGltfExporter` | AutoCAD 导出插件与 bundle 清单 |
+| `src/Shared` | 两个导出器共用的 [GLB 构建代码与数据契约](specs/glb-contract.md) |
 | `src/draco_encoder_wrapper` | Draco 原生编码 DLL |
 | `src/web-viewer` | React + three.js Web 查看器 |
 
@@ -66,15 +68,15 @@ AutoCAD 导出的模型会保留图层信息，可以在右侧图层面板中单
 
 - Windows 64 位
 - Visual Studio 2022/2026 或 Build Tools（包含 MSBuild、.NET 桌面开发和 C++ 桌面开发工具；在 VS 内构建 Revit 2027 需要支持 .NET 10 的 Visual Studio 2026，也可使用 .NET 10 SDK 命令行构建）
-- .NET Framework 4.8 Developer Pack
-- .NET 8 SDK（构建 Revit 2025–2026 时需要）
-- .NET 10 SDK（构建 Revit 2027 时需要）
+- 按 [Revit 版本矩阵](specs/revit-export.md#版本支持矩阵)安装对应的 .NET Framework 4.8 Developer Pack、.NET 8 SDK 或 .NET 10 SDK。AutoCAD 插件使用 .NET Framework 4.8 Developer Pack。
 - CMake
-- 目标版本的 Revit（仅使用本机 API 引用、F5 调试或手工验证时需要）
-- AutoCAD 2020–2024 任一版本（编译 AutoCAD 插件时需要）
+- 目标版本的 Revit（使用本机 API、运行安装脚本、F5 调试或手工验证时需要）
+- 默认使用受支持的本机 AutoCAD 编译插件，发布脚本使用 NuGet API 引用。
 - Node.js 和 pnpm 9（编译 Web 查看器时需要）
 
 以下命令均在仓库根目录的 PowerShell 中执行。
+
+<a id="build-draco"></a>
 
 ### 1️⃣ 编译 Draco 原生库
 
@@ -93,6 +95,8 @@ powershell -ExecutionPolicy Bypass -File .\src\draco_encoder_wrapper\build.ps1 -
 
 ✅ 产物将复制到 `output\draco_encoder.dll`。
 
+<a id="build-revit"></a>
+
 ### 2️⃣ 编译 Revit 插件
 
 Revit 插件只有一个 SDK-style `.csproj`。在 Visual Studio 中打开 `src\RevitGltfExporter\RevitGltfExporter.slnx`，选择目标年份配置（例如 `Revit2025-Release | x64`）后构建；也可以在 Developer PowerShell 中执行：
@@ -107,19 +111,19 @@ msbuild .\src\RevitGltfExporter\RevitGltfExporter\RevitGltfExporter.csproj /rest
 /p:UseLocalRevitReferences=true /p:RevitInstallPath="D:\Autodesk\Revit 2025"
 ```
 
-✅ 主要产物为 `output\Revit2025\RevitGltfExporter.2025.dll`。2019–2024 配置自动使用 `net48`，2025–2026 使用 `net8.0-windows`，2027 使用 `net10.0-windows`；每个版本仍输出到独立的 `output\Revit<version>\` 目录。
+✅ 示例产物为 `output\Revit2025\RevitGltfExporter.2025.dll`。每个年份使用独立目录，完整依赖和清单位置见[输出与安装](specs/revit-export.md#输出与安装)。
 
-Visual Studio 的 Configuration Manager 提供 `Revit2019-Debug` 至 `Revit2027-Release` 的版本专用配置。配置名称中的年份会自动设置 `RevitVersion`，并选择目标框架、API 包、条件编译符号、输出目录和对应的 `Revit.exe` 调试启动路径。`Debug`/`Release` 后缀仍分别控制调试符号和优化选项。编译或 F5 调试前请关闭目标 Revit，避免已加载的插件 DLL 被锁定。
+Visual Studio 的 `Revit<年份>-Debug` 和 `Revit<年份>-Release` 配置会设置 `RevitVersion` 并选择对应的框架、API、输出目录和调试程序。编译或 F5 调试前请关闭目标 Revit，避免插件 DLL 被锁定。
 
 ### 3️⃣ 编译 AutoCAD 插件
 
 在 Visual Studio 中打开 `src\AutoCadGltfExporter\AutoCadGltfExporter.slnx`，选择 `Release | x64` 后构建；也可以执行：
 
 ```powershell
-msbuild .\src\AutoCadGltfExporter\AutoCadGltfExporter.slnx /m /p:Configuration=Release /p:Platform=x64
+msbuild .\src\AutoCadGltfExporter\AutoCadGltfExporter.slnx /restore /m /p:Configuration=Release /p:Platform=x64
 ```
 
-项目会自动查找 AutoCAD 2020–2024。安装在其他目录时，增加：
+项目会自动查找[支持的 AutoCAD 版本](specs/autocad-export.md)。安装在其他目录时，追加以下参数。
 
 ```powershell
 /p:AutoCadInstallPath="D:\Autodesk\AutoCAD 2024"
@@ -135,8 +139,9 @@ output\AutoCadGltfExporter.bundle\
 ### 4️⃣ 编译 Web 查看器
 
 ```powershell
-cd .\src\web-viewer
+Set-Location .\src\web-viewer
 pnpm install
+pnpm typecheck
 pnpm build
 ```
 
@@ -144,7 +149,7 @@ pnpm build
 
 ## 🚢 发布安装包
 
-推送 `v主版本.次版本.修订号` 格式的 tag（例如 `v1.2.3`）后，GitHub Actions 会构建 Draco、Revit 2019–2027 插件和 AutoCAD 2020–2024 插件，并自动创建 GitHub Release。Release 包含九个 Revit x64 MSI、一个 AutoCAD x64 MSI 和 `SHA256SUMS.txt`；Web Viewer 不参与此发布流程。
+推送 `v主版本.次版本.修订号` 格式的 tag 后，GitHub Actions 构建 Draco 和两个插件，按[发布验收](specs/overview.md#发布验收)上传各年份的 Revit MSI、AutoCAD MSI 和 `SHA256SUMS.txt`。Web Viewer 独立部署。
 
 ```powershell
 git tag v1.2.3
@@ -157,7 +162,7 @@ git push origin v1.2.3
 powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -Version v1.2.3
 ```
 
-该命令默认构建 Revit 2019–2027 九个 MSI 和一个 AutoCAD MSI。若只需发布指定 Revit 版本，可传入 `-RevitVersions 2025`；发布资产文件名包含 Revit 年份。
+该命令默认覆盖全部支持年份。本地只需构建指定年份的 Revit 安装包时，可追加 `-RevitVersions 2025`，AutoCAD MSI 仍会生成。
 
 ## 📦 安装插件
 
@@ -169,20 +174,20 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -Version v1
 powershell -ExecutionPolicy Bypass -File .\scripts\install-plugins.ps1
 ```
 
-🚀 该脚本会依次构建 Draco、Revit 插件和 AutoCAD 插件，并安装到 Revit 的 Addins 目录。也可以只安装其中一个：
+🚀 脚本默认构建 Draco、Revit 2019 和 AutoCAD 插件。Revit 清单写入当前用户的 Addins 目录，AutoCAD bundle 写入全局 ApplicationPlugins 目录。可在 PowerShell 中直接调用脚本选择目标和年份。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install-plugins.ps1 -Target Revit -RevitYears 2019,2025,2027
-powershell -ExecutionPolicy Bypass -File .\scripts\install-plugins.ps1 -Target AutoCAD
+.\scripts\install-plugins.ps1 -Target Revit -RevitYears 2019,2025,2027
+.\scripts\install-plugins.ps1 -Target AutoCAD
 ```
 
-默认 Revit 构建不需要本机安装目录；需要使用本机 API 编译时，增加 `-UseLocalRevitReferences -RevitInstallPath`（多版本使用 `-RevitInstallPaths`）。AutoCAD 仍可通过 `-AutoCadInstallPath` 指定安装路径。
+Revit 默认用 NuGet 编译，安装脚本仍会检查目标宿主目录。使用本机 API 时加 `-UseLocalRevitReferences`，自定义目录用 `-RevitInstallPath`，多个目录用 `-RevitInstallPaths` 并按年份列表排序。AutoCAD 用 `-AutoCadInstallPath` 指定安装路径。
 
 ### 🏢 手动安装 Revit 插件
 
 1. 构建目标版本，例如 `RevitVersion=2025`，生成 `output\Revit2025\RevitGltfExporter.2025.dll`。
 2. 将该目录中的 `.addin` 文件复制到 `%AppData%\Autodesk\Revit\Addins\2025\`。
-3. 确认对应目录中的 `RevitGltfExporter.2025.dll`、`RevitGltfExporter.2025.deps.json`、`GltfExporter.Shared.dll`、`Newtonsoft.Json.dll` 和 `draco_encoder.dll` 位于同一目录。
+3. 确认清单的 `Assembly` 指向该年份的插件 DLL，并将依赖保留在 DLL 所在目录。全局 MSI 使用[按版本区分的清单目录](specs/revit-export.md#输出与安装)。
 4. 重启 Revit。
 
 ### 📐 手动安装 AutoCAD 插件
@@ -217,7 +222,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-plugins.ps1 -Target A
 启动开发服务器：
 
 ```powershell
-cd .\src\web-viewer
+Set-Location .\src\web-viewer
 pnpm install
 pnpm dev
 ```
@@ -232,7 +237,7 @@ pnpm dev
 ## ⚠️ 注意事项
 
 - 🗜️ 启用 Draco 时，`draco_encoder.dll` 必须与插件 DLL 位于同一目录。
-- 🔧 Revit 或 AutoCAD API 引用缺失时，请检查产品安装目录，并通过对应的 MSBuild 属性覆盖默认路径。
+- 🔧 Revit 默认引用缺失时检查 NuGet 还原和目标年份。本机 API 模式下检查安装路径及程序集版本。
 - 🔁 插件安装或更新后，应重启 Revit/AutoCAD。
 
 ## 📚 相关文档
