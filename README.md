@@ -240,3 +240,7 @@ pnpm dev
 - [Revit GLB 导出实现](docs/revit-glb-export-implementation.md)
 - [AutoCAD GLB 导出实现](docs/autocad-glb-export-implementation.md)
 - [性能优化说明](docs/performance-optimization.md)
+
+## 许可证
+
+本仓库作者自有的源代码和文档采用 [MITNC-1.0](./LICENSE) 许可证。第三方代码、依赖、库、SDK、二进制文件及素材仍受各自的原有许可证约束。Draco 继续采用 Apache-2.0 许可证，详见 [Draco 许可](./THIRD_PARTY_NOTICES/Draco-LICENSE.txt)。
