@@ -93,7 +93,7 @@ namespace AutoCadGltfExporter.Export
             }
         }
 
-        public void WriteGlb(string path) => _builder.WriteGlb(path);
+        public void WriteGlb(string path) => _builder.WriteGlbAtomically(path);
 
         // ---------- scene dispatch ----------
 
@@ -260,7 +260,7 @@ namespace AutoCadGltfExporter.Export
                 Name = SafeName(br),
                 Mesh = meshIdx.Value,
                 Matrix = DwgUnitConverter.ToGltfMatrix(context.Transform * br.BlockTransform, _unitScale),
-                Extras = DwgPropertyCollector.Collect(br, tr)
+                Extras = DwgPropertyCollector.Collect(br, tr, _options.IncludeProperties)
             };
             bucket.InstanceNodes.Add(node);
         }
@@ -845,6 +845,7 @@ namespace AutoCadGltfExporter.Export
 
         private void AddEntityExtras(LayerBucket bucket, Entity entity, Transaction tr)
         {
+            if (!_options.IncludeProperties) return;
             bucket.PerEntityExtras.Add(new EntityExtras
             {
                 Extras = DwgPropertyCollector.Collect(entity, tr),

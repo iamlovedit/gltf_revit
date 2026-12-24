@@ -54,39 +54,16 @@ namespace AutoCadGltfExporter.Export
         // unit scale factor.
         public static float[] ToGltfMatrix(Matrix3d m, double scale)
         {
-            // Axis swap matrix S = [[1,0,0],[0,0,-1],[0,1,0]] sends (x,y,z) -> (x,z,-y).
-            // Final = S * (scale * m); apply S to translation and to each column basis vector.
-            var t = new[]
+            // Template vertices are already in meters and Y-up. For S(x,y,z) =
+            // (x,z,-y), the instance basis is S * M * S^-1. Only translation
+            // needs the drawing-unit scale. Each row below is one glTF column.
+            return new float[]
             {
-                m[0, 3], m[1, 3], m[2, 3]
+                (float)m[0, 0],  (float)m[2, 0], (float)-m[1, 0], 0f,
+                (float)m[0, 2],  (float)m[2, 2], (float)-m[1, 2], 0f,
+                (float)-m[0, 1], (float)-m[2, 1], (float)m[1, 1], 0f,
+                (float)(m[0, 3] * scale), (float)(m[2, 3] * scale), (float)(-m[1, 3] * scale), 1f
             };
-            var c0 = new[] { m[0, 0], m[1, 0], m[2, 0] };
-            var c1 = new[] { m[0, 1], m[1, 1], m[2, 1] };
-            var c2 = new[] { m[0, 2], m[1, 2], m[2, 2] };
-
-            var result = new float[16];
-            // glTF expects column-major: result[col*4 + row]
-            WriteColumn(result, 0, Swap(c0));
-            WriteColumn(result, 1, Swap(c1));
-            WriteColumn(result, 2, Swap(c2));
-
-            // Translation column (col 3): swap axes, then scale.
-            var tt = Swap(t);
-            result[12] = (float)(tt[0] * scale);
-            result[13] = (float)(tt[1] * scale);
-            result[14] = (float)(tt[2] * scale);
-            result[15] = 1f;
-            return result;
-        }
-
-        private static double[] Swap(double[] v) => new[] { v[0], v[2], -v[1] };
-
-        private static void WriteColumn(float[] dst, int col, double[] basis)
-        {
-            dst[col * 4 + 0] = (float)basis[0];
-            dst[col * 4 + 1] = (float)basis[1];
-            dst[col * 4 + 2] = (float)basis[2];
-            dst[col * 4 + 3] = 0f;
         }
     }
 }

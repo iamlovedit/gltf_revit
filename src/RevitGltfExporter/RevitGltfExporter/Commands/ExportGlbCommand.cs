@@ -60,25 +60,34 @@ namespace RevitGltfExporter.Commands
 
             try
             {
-                var context = new RevitExportContext(doc, options);
-                var exporter = new CustomExporter(doc, context)
+                var result = "Exported to " + outputPath;
+                using (var properties = options.IncludeProperties ? new RevitPropertyCollector() : null)
                 {
-                    IncludeGeometricObjects = true,
-                    ShouldStopOnError = false
-                };
+                    var context = new RevitExportContext(doc, properties);
+                    using (var exporter = new CustomExporter(doc, context)
+                    {
+                        IncludeGeometricObjects = true,
+                        ShouldStopOnError = false
+                    })
+                    {
 #if REVIT2019
-                exporter.Export(view);
+                        exporter.Export(view);
 #else
-                exporter.Export((View)view);
+                        exporter.Export((View)view);
 #endif
-                new RevitExportWriter().Write(
-                    context.Elements,
-                    context.Materials,
-                    options,
-                    RevitApiVersion.Current,
-                    outputPath);
+                    }
+                    new RevitExportWriter().Write(
+                        context.Elements,
+                        context.Materials,
+                        options,
+                        RevitApiVersion.Current,
+                        outputPath);
 
-                TaskDialog.Show("Export GLB", "Exported to " + outputPath);
+                    if (properties != null && properties.ConversionFailures > 0)
+                        result += "\nSkipped " + properties.ConversionFailures + " parameters due to unit conversion errors.\n"
+                            + properties.FirstFailure;
+                }
+                TaskDialog.Show("Export GLB", result);
                 return Result.Succeeded;
             }
             catch (Exception ex)

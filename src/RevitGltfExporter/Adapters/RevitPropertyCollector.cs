@@ -3,9 +3,16 @@ using Autodesk.Revit.DB;
 
 namespace RevitGltfExporter.Adapters
 {
-    internal static class RevitPropertyCollector
+    internal sealed class RevitPropertyCollector : System.IDisposable
     {
-        public static Dictionary<string, object> Collect(Element element)
+        private readonly Units _metricUnits = new Units(UnitSystem.Metric);
+
+        public int ConversionFailures { get; private set; }
+        public string FirstFailure { get; private set; }
+
+        public void Dispose() => _metricUnits.Dispose();
+
+        public Dictionary<string, object> Collect(Element element)
         {
             var values = new Dictionary<string, object>();
             if (element == null) return values;
@@ -19,7 +26,20 @@ namespace RevitGltfExporter.Adapters
                 {
                     case StorageType.String: value = parameter.AsString(); break;
                     case StorageType.Integer: value = parameter.AsInteger(); break;
-                    case StorageType.Double: value = ConvertDouble(parameter); break;
+                    case StorageType.Double:
+                        if (!parameter.HasValue) break;
+                        try
+                        {
+                            value = ConvertDouble(parameter);
+                        }
+                        catch (Autodesk.Revit.Exceptions.ApplicationException ex)
+                        {
+                            // Never substitute an internal value with an unknown unit.
+                            ConversionFailures++;
+                            if (FirstFailure == null)
+                                FirstFailure = RevitApiVersion.ElementIdToString(element.Id) + " / " + name + ": " + ex.Message;
+                        }
+                        break;
                     case StorageType.ElementId:
                         value = RevitApiVersion.ElementIdToString(parameter.AsElementId());
                         break;
@@ -29,21 +49,40 @@ namespace RevitGltfExporter.Adapters
             return values;
         }
 
-        private static double ConvertDouble(Parameter parameter)
+        private double ConvertDouble(Parameter parameter)
         {
-            var raw = parameter.AsDouble();
-            try
-            {
+            var value = parameter.AsDouble();
+            // Select units by physical quantity, independently of project display settings.
 #if REVIT2021_OR_LATER
-                return UnitUtils.ConvertFromInternalUnits(raw, parameter.GetUnitTypeId());
+#if REVIT2021
+            var spec = parameter.Definition.GetSpecTypeId();
 #else
-                return UnitUtils.ConvertFromInternalUnits(raw, parameter.DisplayUnitType);
+            var spec = parameter.Definition.GetDataType();
 #endif
-            }
-            catch
+            if (spec == SpecTypeId.Number) return value;
+            ForgeTypeId unit;
+            if (UnitUtils.IsValidUnit(spec, UnitTypeId.Meters)) unit = UnitTypeId.Meters;
+            else if (UnitUtils.IsValidUnit(spec, UnitTypeId.SquareMeters)) unit = UnitTypeId.SquareMeters;
+            else if (UnitUtils.IsValidUnit(spec, UnitTypeId.CubicMeters)) unit = UnitTypeId.CubicMeters;
+            else
             {
-                return raw;
+                using (var format = _metricUnits.GetFormatOptions(spec))
+                    unit = format.GetUnitTypeId();
             }
+#else
+            var spec = parameter.Definition.UnitType;
+            if (spec == UnitType.UT_Number) return value;
+            DisplayUnitType unit;
+            if (UnitUtils.IsValidDisplayUnit(spec, DisplayUnitType.DUT_METERS)) unit = DisplayUnitType.DUT_METERS;
+            else if (UnitUtils.IsValidDisplayUnit(spec, DisplayUnitType.DUT_SQUARE_METERS)) unit = DisplayUnitType.DUT_SQUARE_METERS;
+            else if (UnitUtils.IsValidDisplayUnit(spec, DisplayUnitType.DUT_CUBIC_METERS)) unit = DisplayUnitType.DUT_CUBIC_METERS;
+            else
+            {
+                using (var format = _metricUnits.GetFormatOptions(spec))
+                    unit = format.DisplayUnits;
+            }
+#endif
+            return UnitUtils.ConvertFromInternalUnits(value, unit);
         }
     }
 }

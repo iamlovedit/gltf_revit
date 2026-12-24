@@ -31,7 +31,7 @@
 
 在 `src/web-viewer/` 运行 `pnpm install` 和 `pnpm dev`。本地文件由 `App` 创建对象 URL，[AsyncGltfLoader](src/web-viewer/src/viewer/AsyncGltfLoader.ts) 分块读取并组装缓冲区后调用 `parseAsync`，`SceneManager` 分批加入场景。排查进度时分别观察读取结束、解析完成和场景就绪三个时点。
 
-[Vite 配置](src/web-viewer/vite.config.ts)从 three.js 复制解码器。运行 `pnpm typecheck` 和 `pnpm build` 后，检查 `dist/draco/` 以及部署站点的 `/draco/` 请求。发布整个 `dist/` 目录。
+运行 `pnpm test` 回归检查进度、加载失败、取消、重试和图元 ID。运行 `pnpm typecheck` 和 `pnpm build` 后，检查 [Vite 配置](src/web-viewer/vite.config.ts)从 three.js 复制的 `dist/draco/` 解码资源。发布整个 `dist/` 目录并核对站点的 `/draco/` 请求。
 
 ## 联调检查
 
@@ -41,7 +41,7 @@
 | --- | --- |
 | Revit 链接、族实例、透明材质 | 对比各支持年份的变换、法线、UV、透明度和参数单位。保留逐年 Release 构建、安装和宿主手工导出结果 |
 | 大整数 ID | 用 `"9007199254740993"` 作为 `elementId` 字符串样例，对照 JSON、拾取状态和面板文本，确认没有精度损失 |
-| DWG 纯线、混合几何、块实例 | 检查[扩展声明](specs/glb-contract.md#draco-约定)、图层独立显隐、实例矩阵和属性拾取 |
+| DWG 纯线、混合几何、块实例 | 检查[扩展声明](specs/glb-contract.md#draco-约定)、图层独立显隐和属性拾取。对平移、旋转和非均匀缩放的块，将模板顶点乘以实例矩阵，与 DWG 世界坐标换轴转米后的结果逐点比较 |
 | 属性关闭 | 检查[节点字段](specs/glb-contract.md#属性约定)，区分始终保留的标识和需要省略的属性 |
 | 取消或失败 | 检查诊断、目标文件和宿主状态。对 AutoCAD 另查 `Facetres`、文档锁、事务和写入中断 |
 | 加载中断或文件损坏 | 分别检查有无 `Content-Length` 的进度、解析失败时的界面提示、替换文件后的资源释放 |

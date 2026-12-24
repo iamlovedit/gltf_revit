@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Viewer } from "./viewer/Viewer";
 import { PropertyPanel } from "./viewer/PropertyPanel";
 import { LayerPanel } from "./viewer/LayerPanel";
@@ -12,6 +12,11 @@ export default function App() {
   const [sceneManager, setSceneManager] = useState<SceneManager | null>(null);
   const loading = useViewerStore((s) => s.loading);
   const progress = useViewerStore((s) => s.progress);
+  const loadError = useViewerStore((s) => s.loadError);
+
+  useEffect(() => {
+    if (url) return () => URL.revokeObjectURL(url);
+  }, [url]);
 
   // Stable identity so Viewer's effect doesn't tear down the renderer on
   // every App render.
@@ -22,9 +27,9 @@ export default function App() {
   const onPick = (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     if (!f) return;
-    // URL.createObjectURL is synchronous; fetch() later will stream from it.
-    if (url) URL.revokeObjectURL(url);
     setUrl(URL.createObjectURL(f));
+    // Selecting the same file after a failed attempt must trigger onChange.
+    e.target.value = "";
   };
 
   return (
@@ -42,8 +47,13 @@ export default function App() {
           />
         </label>
         {loading && (
-          <div style={{ marginLeft: 12 }}>
+          <div role="status" style={{ marginLeft: 12 }}>
             Loading {(progress * 100).toFixed(0)}%
+          </div>
+        )}
+        {loadError && (
+          <div role="alert" style={errorStyle}>
+            GLB 加载失败。{loadError}
           </div>
         )}
       </div>
@@ -51,7 +61,7 @@ export default function App() {
       <PerformanceOverlay />
       <PropertyPanel />
       <LayerPanel sceneManager={sceneManager} />
-      <BottomToolbar sceneManager={sceneManager} />
+      <BottomToolbar sceneManager={url && !loading && !loadError ? sceneManager : null} />
     </div>
   );
 }
@@ -66,6 +76,15 @@ const toolbar: React.CSSProperties = {
   background: "rgba(30, 31, 34, 0.92)",
   border: "1px solid #333",
   borderRadius: 8,
+};
+
+const errorStyle: React.CSSProperties = {
+  marginLeft: 12,
+  color: "#ffb4ab",
+  maxWidth: "min(440px, 50vw)",
+  maxHeight: "25vh",
+  overflow: "auto",
+  overflowWrap: "anywhere",
 };
 
 const button: React.CSSProperties = {

@@ -13,7 +13,8 @@ export function Viewer({ url, onReady }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const managerRef = useRef<SceneManager | null>(null);
   const setProgress = useViewerStore((s) => s.setProgress);
-  const setLoading = useViewerStore((s) => s.setLoading);
+  const beginLoad = useViewerStore((s) => s.beginLoad);
+  const finishLoad = useViewerStore((s) => s.finishLoad);
   const setSelected = useViewerStore((s) => s.setSelected);
   const setHiddenCount = useViewerStore((s) => s.setHiddenCount);
   const setLayers = useViewerStore((s) => s.setLayers);
@@ -40,34 +41,31 @@ export function Viewer({ url, onReady }: Props) {
     if (!url || !managerRef.current) return;
     const mgr = managerRef.current;
     const ctl = new AbortController();
-    let cancelled = false;
 
     (async () => {
-      setLoading(true);
-      setProgress(0);
+      beginLoad();
+      mgr.clearModel();
       try {
         const gltf = await loadGlb(url, {
           signal: ctl.signal,
-          onProgress: (p) => setProgress(p),
+          onProgress: setProgress,
         });
-        if (cancelled) return;
+        if (ctl.signal.aborted) return;
         await mgr.addGltfProgressively(gltf);
-        if (cancelled) return;
+        if (ctl.signal.aborted) return;
         // Populate the layer panel for DWG-sourced glbs. Returns [] for Revit
         // glbs (no extras.layer), in which case LayerPanel renders nothing.
         setLayers(mgr.getLayers());
+        finishLoad();
       } catch (err) {
-        if (!cancelled) console.error(err);
-      } finally {
-        if (!cancelled) setLoading(false);
+        if (ctl.signal.aborted) return;
+        mgr.clearModel();
+        finishLoad(err instanceof Error && err.message ? err.message : "请检查文件后重试。");
       }
     })();
 
-    return () => {
-      cancelled = true;
-      ctl.abort();
-    };
-  }, [url, setLoading, setProgress, setLayers]);
+    return () => ctl.abort();
+  }, [url, beginLoad, finishLoad, setProgress, setLayers]);
 
   return <div ref={containerRef} style={{ width: "100%", height: "100%" }} />;
 }
@@ -75,7 +73,7 @@ export function Viewer({ url, onReady }: Props) {
 // Walks up the scene graph looking for the first node with glTF extras
 // (GLTFLoader assigns `extras` → `object.userData`). Recognizes both Revit
 // (elementId / parameters) and DWG (handle / layer) extras shapes.
-function resolveExtras(mesh: THREE.Object3D): ElementProps | null {
+export function resolveExtras(mesh: THREE.Object3D): ElementProps | null {
   let obj: THREE.Object3D | null = mesh;
   while (obj) {
     const data = obj.userData as Record<string, unknown> | undefined;
@@ -87,7 +85,7 @@ function resolveExtras(mesh: THREE.Object3D): ElementProps | null {
         data.layer !== undefined)
     ) {
       return {
-        elementId: data.elementId as number | undefined,
+        elementId: readElementId(data.elementId),
         category: data.category as string | undefined,
         family: data.family as string | undefined,
         type:
@@ -102,6 +100,13 @@ function resolveExtras(mesh: THREE.Object3D): ElementProps | null {
     obj = obj.parent;
   }
   return null;
+}
+
+// Older exports used JSON numbers. Never present a rounded ID as exact.
+function readElementId(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" && Number.isSafeInteger(value)) return String(value);
+  return undefined;
 }
 
 function buildDwgParameters(

@@ -419,7 +419,7 @@ point:  (X, Y, Z) -> (X, Z, -Y) * unitScale
 normal: (X, Y, Z) -> (X, Z, -Y)
 ```
 
-块参照矩阵使用 `ToGltfMatrix(Matrix3d m, double scale)` 写成 glTF node matrix。矩阵按 glTF 要求使用 column-major `float[16]`，并对 translation 应用单位缩放。
+块模板的顶点已换轴并转为米。设换轴为 `S(x, y, z) = (x, z, -y)`，块的线性变换为 `M`，平移为 `t`。`ToGltfMatrix` 将线性部分写为 `S × M × S⁻¹`，平移写为 `S(t) × unitScale`，按列存入 `float[16]`。因此只有平移的块会保持模板方向。
 
 ## 6. 图层、颜色和材质
 
@@ -470,7 +470,7 @@ roughnessFactor = 0.8
 - `layerColor`：图层 RGB。
 - `entities`：当 `IncludeProperties = true` 时写入该图层下的实体属性数组。
 
-块实例的 `extras` 由 `DwgPropertyCollector.Collect(...)` 创建，挂到图层节点时更新有效 `layer`。当前实现直接采集块实例属性。核对 `IncludeProperties` 时，应分别检查图层实体数组和块实例字段。
+块实例的 `extras` 由 `DwgPropertyCollector.Collect(...)` 创建，挂到图层节点时更新有效 `layer`。关闭 `IncludeProperties` 后，块实例只保留 `handle` 和 `layer`，图层跳过普通实体属性采集并省略 `entities`。
 
 实体属性包括：
 
@@ -545,7 +545,7 @@ Draco 三角面 primitive 的构造过程：
 6. `AddShadowAccessor(...)` 保留解码后 accessor 的 `count/type/componentType/min/max`，用于符合 glTF 扩展结构。
 7. `extensionsUsed` 和 `extensionsRequired` 都声明 `KHR_draco_mesh_compression`。
 
-`DwgExportContext.WriteGlb` 当前直接调用 `GltfBuilder.WriteGlb(path)` 写入目标文件。写入中断可能留下不完整文件，需按[共通验收](../specs/overview.md#共通验收)单独验证。文件结构如下。
+`DwgExportContext.WriteGlb` 调用 `GltfBuilder.WriteGlbAtomically`，在目标目录写完临时文件后再替换旧文件或移动到新路径。按[共通验收](../specs/overview.md#共通验收)验证写入失败时，应检查原文件保持不变且临时文件已清理。文件结构如下。
 
 1. GLB header。
 2. JSON chunk。

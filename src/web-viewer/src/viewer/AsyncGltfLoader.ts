@@ -21,16 +21,17 @@ export interface LoadOptions {
   signal?: AbortSignal;
 }
 
-// Streams the response body so a progress bar updates smoothly while the
-// network transfer is in flight, then hands the assembled ArrayBuffer to
-// GLTFLoader.parseAsync. Parse + Draco decode happen on a worker pool.
+// Reserve the last 5% for parsing and Draco decoding. Even a complete
+// transfer can still fail to parse, or be superseded by another file.
+const READ_PROGRESS_LIMIT = 0.95;
+
 export async function loadGlb(
   url: string,
   opts: LoadOptions = {},
 ): Promise<GLTF> {
   const res = await fetch(url, { signal: opts.signal });
-  if (!res.ok) throw new Error(`Failed to fetch ${url}: ${res.status}`);
-  if (!res.body) throw new Error("ReadableStream not supported by response");
+  if (!res.ok) throw new Error(`读取文件失败（HTTP ${res.status}）`);
+  if (!res.body) throw new Error("无法读取文件内容");
 
   const total = Number(res.headers.get("Content-Length") ?? 0);
   const reader = res.body.getReader();
@@ -39,16 +40,17 @@ export async function loadGlb(
 
   while (true) {
     const { done, value } = await reader.read();
+    opts.signal?.throwIfAborted();
     if (done) break;
     if (value) {
       chunks.push(value);
       received += value.byteLength;
-      if (total && opts.onProgress) opts.onProgress(received / total);
-      else if (opts.onProgress)
-        opts.onProgress(Math.min(0.95, received / (received + 1_000_000)));
+      const progress = total > 0
+        ? (received / total) * READ_PROGRESS_LIMIT
+        : received / (received + 1_000_000);
+      opts.onProgress?.(Math.min(READ_PROGRESS_LIMIT, progress));
     }
   }
-  opts.onProgress?.(1);
 
   const buffer = new Uint8Array(received);
   let offset = 0;
@@ -58,6 +60,7 @@ export async function loadGlb(
   }
 
   const gltf = await getLoader().parseAsync(buffer.buffer, "");
+  opts.signal?.throwIfAborted();
 
   // GLTFLoader puts extras on the parent node only. For DWG-sourced glbs the
   // Mesh / LineSegments live as children of a layer node, so the layer name
@@ -78,5 +81,6 @@ export async function loadGlb(
     }
   });
 
+  opts.onProgress?.(1);
   return gltf;
 }

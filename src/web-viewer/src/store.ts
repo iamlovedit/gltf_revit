@@ -6,7 +6,7 @@ export type { RenderStats };
 export type CameraMode = "perspective" | "orthographic";
 
 export interface ElementProps {
-  elementId?: number;
+  elementId?: string;
   category?: string;
   family?: string;
   type?: string;
@@ -22,6 +22,7 @@ export interface LayerInfo {
 interface ViewerState {
   progress: number;
   loading: boolean;
+  loadError: string | null;
   selected: ElementProps | null;
   stats: RenderStats | null;
   sectionBoxEnabled: boolean;
@@ -31,7 +32,8 @@ interface ViewerState {
   layers: LayerInfo[];
   layerVisibility: Record<string, boolean>;
   setProgress: (p: number) => void;
-  setLoading: (b: boolean) => void;
+  beginLoad: () => void;
+  finishLoad: (error?: string) => void;
   setSelected: (p: ElementProps | null) => void;
   setStats: (s: RenderStats) => void;
   setSectionBoxEnabled: (b: boolean) => void;
@@ -45,6 +47,7 @@ interface ViewerState {
 export const useViewerStore = create<ViewerState>((set) => ({
   progress: 0,
   loading: false,
+  loadError: null,
   selected: null,
   stats: null,
   sectionBoxEnabled: false,
@@ -54,7 +57,18 @@ export const useViewerStore = create<ViewerState>((set) => ({
   layers: [],
   layerVisibility: {},
   setProgress: (progress) => set({ progress }),
-  setLoading: (loading) => set({ loading }),
+  beginLoad: () =>
+    set({
+      progress: 0,
+      loading: true,
+      loadError: null,
+      selected: null,
+      hiddenCount: 0,
+      sectionBoxEnabled: false,
+      layers: [],
+      layerVisibility: {},
+    }),
+  finishLoad: (error) => set({ loading: false, loadError: error ?? null }),
   setSelected: (selected) => set({ selected }),
   setStats: (stats) => set({ stats }),
   setSectionBoxEnabled: (sectionBoxEnabled) => set({ sectionBoxEnabled }),

@@ -62,6 +62,7 @@ export class SceneManager {
   })();
   private readonly pointer = new THREE.Vector2();
   private disposed = false;
+  private model: THREE.Group | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private pickCallback: PickCallback | null = null;
   private statsCallback: StatsCallback | null = null;
@@ -143,6 +144,24 @@ export class SceneManager {
     this.needsRender = true;
   };
 
+  clearModel() {
+    if (!this.model) return;
+    this.setHighlighted(null);
+    this.hiddenSet.clear();
+    this.sectionBox.reset();
+    this.scene.remove(this.model);
+    this.model.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      mesh.geometry?.dispose();
+      const mat = mesh.material;
+      if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
+      else mat?.dispose();
+    });
+    this.model = null;
+    this.renderer.renderLists.dispose();
+    this.invalidate();
+  }
+
   // Adds the gltf to the scene but keeps meshes hidden and reveals them in
   // batches. Between batches we await renderer.compileAsync so WebGL programs
   // are compiled ahead of the first render of each batch, spreading the
@@ -159,17 +178,19 @@ export class SceneManager {
 
     const prevVisibility = meshes.map((m) => m.visible);
     for (const m of meshes) m.visible = false;
-    this.scene.add(gltf.scene);
+    this.model = gltf.scene;
+    this.scene.add(this.model);
 
     const BATCH = 150;
     for (let i = 0; i < meshes.length; i += BATCH) {
-      if (this.disposed) return;
+      if (this.model !== gltf.scene) return;
       const end = Math.min(i + BATCH, meshes.length);
       for (let j = i; j < end; j++) meshes[j].visible = prevVisibility[j];
       // compileAsync traverses visible objects; hidden batches are skipped and
       // already-compiled programs are a no-op, so each call only pays for the
       // newly-revealed slice.
       await this.renderer.compileAsync(this.scene, this.camera, this.scene);
+      if (this.model !== gltf.scene) return;
       // If the section box has ever been activated, propagate its clipping
       // planes to materials of newly-revealed meshes so the cut stays
       // consistent across streamed batches.
@@ -179,7 +200,7 @@ export class SceneManager {
       await new Promise<void>((r) => requestAnimationFrame(() => r()));
     }
 
-    if (this.disposed) return;
+    if (this.model !== gltf.scene) return;
     this.frameSelection();
     this.invalidate();
   }
@@ -256,10 +277,10 @@ export class SceneManager {
   }
 
   isolateSelected() {
-    if (!this.highlighted) return;
+    if (!this.highlighted || !this.model) return;
     const keep = this.highlighted;
     this.setHighlighted(null);
-    this.scene.traverse((obj) => {
+    this.model.traverse((obj) => {
       const mesh = obj as THREE.Mesh;
       if (!mesh.isMesh || mesh === keep) return;
       if (mesh.visible) {
@@ -279,7 +300,8 @@ export class SceneManager {
   }
 
   setStandardView(view: StandardView) {
-    const box = new THREE.Box3().setFromObject(this.scene);
+    if (!this.model) return;
+    const box = new THREE.Box3().setFromObject(this.model);
     if (!isFinite(box.min.x) || box.isEmpty()) return;
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
@@ -298,7 +320,7 @@ export class SceneManager {
   }
 
   setCameraMode(mode: CameraMode) {
-    if (mode === this.cameraMode) return;
+    if (mode === this.cameraMode || !this.model) return;
     const { clientWidth: w, clientHeight: h } = this.container;
     const aspect = w / h;
     const target = this.controls.target.clone();
@@ -312,7 +334,7 @@ export class SceneManager {
         Math.tan(THREE.MathUtils.degToRad(this.perspCamera.fov) / 2) *
         Math.max(dist, 1e-3);
       const halfW = halfH * aspect;
-      const box = new THREE.Box3().setFromObject(this.scene);
+      const box = new THREE.Box3().setFromObject(this.model);
       const maxDim = box.isEmpty()
         ? 200
         : box.getSize(new THREE.Vector3()).length();
@@ -354,7 +376,7 @@ export class SceneManager {
   }
 
   enableSectionBox() {
-    this.sectionBox.enable();
+    if (this.model) this.sectionBox.enable(this.model);
   }
 
   disableSectionBox() {
@@ -385,7 +407,8 @@ export class SceneManager {
   }
 
   private frameSelection() {
-    const box = new THREE.Box3().setFromObject(this.scene);
+    if (!this.model) return;
+    const box = new THREE.Box3().setFromObject(this.model);
     if (!isFinite(box.min.x)) return;
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
@@ -460,13 +483,17 @@ export class SceneManager {
     // Let the section box handle take precedence when a face handle is hit;
     // if so, skip normal picking for this event.
     if (this.sectionBox.tryStartDrag(ev)) return;
-    if (!this.pickCallback) return;
+    if (!this.pickCallback || !this.model) return;
     const rect = this.renderer.domElement.getBoundingClientRect();
     this.pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
     this.pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.pointer, this.camera);
-    const hits = this.raycaster.intersectObjects(this.scene.children, true);
+    // Raycaster also intersects invisible section handles and hidden layers.
+    const hits = this.raycaster.intersectObject(this.model, true);
     const obj = hits.find((h) => {
+      for (let node: THREE.Object3D | null = h.object; node; node = node.parent) {
+        if (!node.visible) return false;
+      }
       const o = h.object as THREE.Mesh & THREE.LineSegments;
       return o.isMesh || o.isLineSegments || (o as THREE.Line).isLine;
     })?.object;
@@ -545,7 +572,7 @@ export class SceneManager {
   dispose() {
     this.disposed = true;
     this.statsCallback = null;
-    this.setHighlighted(null);
+    this.clearModel();
     this.sectionBox.dispose();
     this.renderer.setAnimationLoop(null);
     this.controls.removeEventListener("change", this.invalidate);
@@ -557,16 +584,6 @@ export class SceneManager {
     this.renderer.domElement.removeEventListener("mousedown", this.onMouseDown);
     this.renderer.domElement.removeEventListener("auxclick", preventDefault);
     this.resizeObserver?.disconnect();
-    this.scene.traverse((obj) => {
-      const mesh = obj as THREE.Mesh;
-      mesh.geometry?.dispose?.();
-      const mat = mesh.material as
-        | THREE.Material
-        | THREE.Material[]
-        | undefined;
-      if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-      else mat?.dispose?.();
-    });
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }

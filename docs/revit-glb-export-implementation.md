@@ -272,7 +272,7 @@ Revit 当前实现是一图元一 node，不做 FamilyInstance 级别的 mesh �
 
 `RevitExportWriter` 保留 `elementId`，按可用性写入 `category`、`family`、`type`。勾选属性时，[RevitPropertyCollector](../src/RevitGltfExporter/Adapters/RevitPropertyCollector.cs) 按参数名建立字典，写入 `parameters`。
 
-双精度参数需重点核对。当前 `ConvertDouble` 使用参数单位，异常时返回原值。验收时须对照 [Revit 导出行为](../specs/revit-export.md#导出行为)检查转换结果，尤其是项目显示单位与规范单位不同的情况。
+`ConvertDouble` 按[导出行为](../specs/revit-export.md#导出行为)将长度、面积和体积统一换算为米、平方米和立方米。无量纲数值保持原值，其他物理量使用 Revit 的公制默认单位，均独立于项目显示设置。未赋值的双精度参数会跳过。若 Revit API 报告单位转换错误，则省略该参数，并在导出结果中报告失败总数和首个出错的图元 ID、参数名与原因。
 
 ## 6. GLB 写入机制
 

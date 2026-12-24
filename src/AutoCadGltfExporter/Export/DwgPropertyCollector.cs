@@ -8,13 +8,15 @@ namespace AutoCadGltfExporter.Export
     // linetype, lineweight, plus XData and ExtensionDictionary if present.
     internal static class DwgPropertyCollector
     {
-        public static Dictionary<string, object> Collect(Entity entity, Transaction tr)
+        public static Dictionary<string, object> Collect(Entity entity, Transaction tr, bool includeProperties = true)
         {
             var dict = new Dictionary<string, object>();
             if (entity == null) return dict;
 
             dict["handle"] = entity.Handle.Value.ToString("X");
             dict["layer"] = entity.Layer ?? "0";
+            if (!includeProperties) return dict;
+
             dict["linetype"] = entity.Linetype;
             dict["lineweight"] = (int)entity.LineWeight;
             dict["color"] = entity.Color?.ColorNameForDisplay ?? entity.Color?.ToString();

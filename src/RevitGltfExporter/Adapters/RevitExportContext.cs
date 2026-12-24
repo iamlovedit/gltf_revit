@@ -1,6 +1,5 @@
 using System.Collections.Generic;
 using Autodesk.Revit.DB;
-using GltfExporter.Shared;
 using RevitGltfExporter.Core;
 
 namespace RevitGltfExporter.Adapters
@@ -8,7 +7,7 @@ namespace RevitGltfExporter.Adapters
     internal sealed class RevitExportContext : IExportContext
     {
         private readonly Document _document;
-        private readonly ExportOptions _options;
+        private readonly RevitPropertyCollector _properties;
         private readonly List<RevitElementData> _elements = new List<RevitElementData>();
         private readonly List<RevitMaterialData> _materials = new List<RevitMaterialData>();
         private readonly Dictionary<string, int> _materialIndices = new Dictionary<string, int>();
@@ -16,10 +15,10 @@ namespace RevitGltfExporter.Adapters
         private RevitElementData _current;
         private int _currentMaterial = -1;
 
-        public RevitExportContext(Document document, ExportOptions options)
+        public RevitExportContext(Document document, RevitPropertyCollector properties)
         {
             _document = document;
-            _options = options;
+            _properties = properties;
             _transforms.Push(Transform.Identity);
         }
 
@@ -39,7 +38,7 @@ namespace RevitGltfExporter.Adapters
                 ElementId = RevitApiVersion.ElementIdToString(elementId),
                 Name = SafeName(element),
                 Category = element?.Category?.Name,
-                Parameters = _options.IncludeProperties ? RevitPropertyCollector.Collect(element) : null
+                Parameters = _properties?.Collect(element)
             };
             var familyInstance = element as FamilyInstance;
             if (familyInstance != null)

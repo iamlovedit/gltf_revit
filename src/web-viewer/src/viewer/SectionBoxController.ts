@@ -117,17 +117,17 @@ export class SectionBoxController {
     deps.scene.add(this.gizmoGroup);
   }
 
-  // First-time enable: compute AABB from scene, assign clippingPlanes to all
+  // First-time enable: compute AABB from the model, assign clippingPlanes to all
   // materials, turn on localClippingEnabled. On subsequent enables we only
   // restore active constants — the array assignment and renderer flag stay
   // permanent so we never trigger shader recompilation on toggle.
-  enable() {
+  enable(model: THREE.Object3D) {
     const deps = this.deps;
     if (!deps || this.enabled) return;
 
     if (!this.hasMaterialAssignment) {
-      deps.scene.updateMatrixWorld(true);
-      const box = new THREE.Box3().setFromObject(deps.scene);
+      model.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(model);
       if (!isFinite(box.min.x) || box.isEmpty()) return;
       // Tiny inflation so the initial box doesn't appear to clip the model.
       const pad = box.getSize(new THREE.Vector3()).length() * 0.002;
@@ -141,7 +141,7 @@ export class SectionBoxController {
         this.handles[key].scale.setScalar(this.handleRadius);
       }
       deps.renderer.localClippingEnabled = true;
-      this.assignPlanesTo(deps.scene);
+      this.assignPlanesTo(model);
       this.hasMaterialAssignment = true;
     }
 
@@ -161,6 +161,12 @@ export class SectionBoxController {
     for (const p of this.planes) p.constant = INACTIVE_CONSTANT;
     this.gizmoGroup.visible = false;
     this.deps?.invalidate();
+  }
+
+  // A replacement model needs new bounds and a fresh material assignment.
+  reset() {
+    this.disable();
+    this.hasMaterialAssignment = false;
   }
 
   // Called by SceneManager after each streaming batch reveals new meshes. If
