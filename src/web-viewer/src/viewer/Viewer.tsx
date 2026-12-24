@@ -6,25 +6,33 @@ import { useViewerStore, ElementProps } from "../store";
 
 interface Props {
   url: string | null;
+  loadNonce: number;
   onReady?: (mgr: SceneManager | null) => void;
+  onRegisterAbort?: (abort: (() => void) | null) => void;
 }
 
-export function Viewer({ url, onReady }: Props) {
+export function Viewer({ url, loadNonce, onReady, onRegisterAbort }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const managerRef = useRef<SceneManager | null>(null);
   const setProgress = useViewerStore((s) => s.setProgress);
-  const beginLoad = useViewerStore((s) => s.beginLoad);
-  const finishLoad = useViewerStore((s) => s.finishLoad);
+  const setLoading = useViewerStore((s) => s.setLoading);
+  const setLoadStage = useViewerStore((s) => s.setLoadStage);
+  const setError = useViewerStore((s) => s.setError);
+  const setHasModel = useViewerStore((s) => s.setHasModel);
+  const setModelMeta = useViewerStore((s) => s.setModelMeta);
   const setSelected = useViewerStore((s) => s.setSelected);
   const setHiddenCount = useViewerStore((s) => s.setHiddenCount);
   const setLayers = useViewerStore((s) => s.setLayers);
+  const setCameraMode = useViewerStore((s) => s.setCameraMode);
+  const resetModelState = useViewerStore((s) => s.resetModelState);
 
   useEffect(() => {
     if (!containerRef.current) return;
     const mgr = new SceneManager(containerRef.current);
-    mgr.onPick((mesh) => setSelected(mesh ? resolveExtras(mesh) : null));
+    mgr.onPick((obj) => setSelected(obj ? resolveExtras(obj) : null));
     mgr.onStats(useViewerStore.getState().setStats);
     mgr.onHiddenChange((n) => setHiddenCount(n));
+    mgr.onCameraModeChange((mode) => setCameraMode(mode));
     managerRef.current = mgr;
     onReady?.(mgr);
     return () => {
@@ -32,49 +40,98 @@ export function Viewer({ url, onReady }: Props) {
       mgr.dispose();
       managerRef.current = null;
     };
-    // onReady intentionally excluded: a fresh callback identity each render
-    // would tear down the WebGL context. App passes a stable ref setter.
+    // onReady intentionally excluded so fresh identities never recreate WebGL context.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [setSelected, setHiddenCount]);
+  }, [setSelected, setHiddenCount, setCameraMode]);
 
   useEffect(() => {
-    if (!url || !managerRef.current) return;
     const mgr = managerRef.current;
+    if (!mgr) return;
+    if (!url) {
+      mgr.clearModel();
+      resetModelState();
+      setLoading(false);
+      setLoadStage("idle");
+      setProgress(0);
+      return;
+    }
+
     const ctl = new AbortController();
+    let cancelled = false;
+
+    const cancelCurrent = () => {
+      cancelled = true;
+      ctl.abort();
+    };
+    onRegisterAbort?.(cancelCurrent);
 
     (async () => {
-      beginLoad();
       mgr.clearModel();
+      resetModelState();
+      setLoading(true);
+      setLoadStage("fetching");
+      setProgress(0);
+      setError(null);
       try {
-        const gltf = await loadGlb(url, {
+        const { gltf, meta } = await loadGlb(url, {
           signal: ctl.signal,
-          onProgress: setProgress,
+          onProgress: (p) => {
+            if (!cancelled) setProgress(p);
+          },
+          onStage: (stage) => {
+            if (!cancelled) setLoadStage(stage);
+          },
         });
-        if (ctl.signal.aborted) return;
-        await mgr.addGltfProgressively(gltf);
-        if (ctl.signal.aborted) return;
-        // Populate the layer panel for DWG-sourced glbs. Returns [] for Revit
-        // glbs (no extras.layer), in which case LayerPanel renders nothing.
+        if (cancelled) return;
+
+        setLoadStage("building");
+        await mgr.addGltfProgressively(gltf, () => cancelled);
+        if (cancelled) return;
+
+        setModelMeta(meta);
+        setHasModel(true);
         setLayers(mgr.getLayers());
-        finishLoad();
       } catch (err) {
-        if (ctl.signal.aborted) return;
-        mgr.clearModel();
-        finishLoad(err instanceof Error && err.message ? err.message : "请检查文件后重试。");
+        const isAbort =
+          cancelled ||
+          (err instanceof Error && err.name === "AbortError");
+        if (!isAbort) {
+          const msg =
+            err instanceof Error
+              ? err.message
+              : "解析 GLB 文件时发生未知错误";
+          console.error(err);
+          mgr.clearModel();
+          setHasModel(false);
+          setError(`模型加载失败：${msg}`);
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+          setLoadStage("idle");
+        }
       }
     })();
 
-    return () => ctl.abort();
-  }, [url, beginLoad, finishLoad, setProgress, setLayers]);
+    return () => {
+      cancelled = true;
+      ctl.abort();
+      onRegisterAbort?.(null);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [url, loadNonce]);
 
-  return <div ref={containerRef} style={{ width: "100%", height: "100%" }} />;
+  return <div ref={containerRef} className="viewer-canvas" />;
 }
 
-// Walks up the scene graph looking for the first node with glTF extras
-// (GLTFLoader assigns `extras` → `object.userData`). Recognizes both Revit
-// (elementId / parameters) and DWG (handle / layer) extras shapes.
-export function resolveExtras(mesh: THREE.Object3D): ElementProps | null {
-  let obj: THREE.Object3D | null = mesh;
+// Walks up the scene graph combining glTF extras (GLTFLoader maps `extras` to
+// `object.userData`). Supports Revit elements (elementId / parameters),
+// AutoCAD block instances (handle / layer / xdata / extDict), and AutoCAD
+// layer buckets (layer / layerColor / entities).
+function resolveExtras(target: THREE.Object3D): ElementProps | null {
+  let obj: THREE.Object3D | null = target;
+  let merged: ElementProps | null = null;
+
   while (obj) {
     const data = obj.userData as Record<string, unknown> | undefined;
     if (
@@ -82,52 +139,92 @@ export function resolveExtras(mesh: THREE.Object3D): ElementProps | null {
       (data.elementId !== undefined ||
         data.parameters !== undefined ||
         data.handle !== undefined ||
+        data.entities !== undefined ||
         data.layer !== undefined)
     ) {
-      return {
-        elementId: readElementId(data.elementId),
-        category: data.category as string | undefined,
-        family: data.family as string | undefined,
+      const dwgParams = buildDwgParameters(data);
+      const revitParams = isPlainObject(data.parameters)
+        ? (data.parameters as Record<string, unknown>)
+        : undefined;
+      const entities = Array.isArray(data.entities)
+        ? (data.entities.filter(isPlainObject) as Record<string, unknown>[])
+        : undefined;
+
+      const candidate: ElementProps = {
+        elementId:
+          typeof data.elementId === "string" ||
+          typeof data.elementId === "number"
+            ? data.elementId
+            : undefined,
+        handle: typeof data.handle === "string" ? data.handle : undefined,
+        category: typeof data.category === "string" ? data.category : undefined,
+        family: typeof data.family === "string" ? data.family : undefined,
         type:
-          (data.type as string | undefined) ??
-          (data.entityType as string | undefined),
-        layer: data.layer as string | undefined,
-        parameters:
-          (data.parameters as Record<string, unknown> | undefined) ??
-          buildDwgParameters(data),
+          typeof data.type === "string"
+            ? data.type
+            : typeof data.entityType === "string"
+              ? data.entityType
+              : undefined,
+        layer: typeof data.layer === "string" ? data.layer : undefined,
+        layerColor: Array.isArray(data.layerColor)
+          ? (data.layerColor as [number, number, number])
+          : undefined,
+        parameters: revitParams ?? dwgParams,
+        entities,
       };
+
+      if (!merged) {
+        merged = candidate;
+      } else {
+        // Fill missing metadata from parent layer/group node (e.g. entities on
+        // the DWG layer node when clicking a child mesh/line primitive).
+        merged = {
+          elementId: merged.elementId ?? candidate.elementId,
+          handle: merged.handle ?? candidate.handle,
+          category: merged.category ?? candidate.category,
+          family: merged.family ?? candidate.family,
+          type: merged.type ?? candidate.type,
+          layer: merged.layer ?? candidate.layer,
+          layerColor: merged.layerColor ?? candidate.layerColor,
+          parameters: merged.parameters ?? candidate.parameters,
+          entities: merged.entities ?? candidate.entities,
+        };
+      }
+
+      // Stop climbing once we reached an entity or layer node with full info.
+      if (
+        merged.elementId !== undefined ||
+        merged.handle !== undefined ||
+        merged.entities !== undefined
+      ) {
+        break;
+      }
     }
     obj = obj.parent;
   }
-  return null;
+  return merged;
 }
 
-// Older exports used JSON numbers. Never present a rounded ID as exact.
-function readElementId(value: unknown): string | undefined {
-  if (typeof value === "string") return value;
-  if (typeof value === "number" && Number.isSafeInteger(value)) return String(value);
-  return undefined;
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 function buildDwgParameters(
   data: Record<string, unknown>,
 ): Record<string, unknown> | undefined {
-  // Pick the keys our DwgPropertyCollector emits, but only include them for
-  // DWG-shaped extras (handle present) so we don't pollute Revit panels.
-  if (data.handle === undefined) return undefined;
   const keys = [
-    "handle",
     "linetype",
     "lineweight",
     "color",
     "colorIndex",
     "xdata",
     "extDict",
-    "entities",
   ];
   const out: Record<string, unknown> = {};
   for (const k of keys) {
-    if (data[k] !== undefined) out[k] = data[k];
+    if (data[k] !== undefined && data[k] !== null && data[k] !== "") {
+      out[k] = data[k];
+    }
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }

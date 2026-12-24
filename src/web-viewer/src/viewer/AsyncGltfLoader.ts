@@ -16,41 +16,111 @@ function getLoader(): GLTFLoader {
   return cachedLoader;
 }
 
+export type LoadStage = "idle" | "fetching" | "parsing" | "building";
+
+export interface ModelMeta {
+  schemaVersion?: string;
+  unit?: string;
+  source?: string;
+  originalUnit?: string;
+}
+
+export interface LoadedGlb {
+  gltf: GLTF;
+  meta: ModelMeta | null;
+}
+
 export interface LoadOptions {
   onProgress?: (ratio: number) => void;
+  onStage?: (stage: LoadStage) => void;
   signal?: AbortSignal;
 }
 
-// Reserve the last 5% for parsing and Draco decoding. Even a complete
-// transfer can still fail to parse, or be superseded by another file.
-const READ_PROGRESS_LIMIT = 0.95;
+function createAbortError(): Error {
+  const err = new Error("加载已取消");
+  err.name = "AbortError";
+  return err;
+}
 
+function extractModelMeta(gltf: GLTF): ModelMeta | null {
+  const parserJson = (
+    gltf.parser as unknown as {
+      json?: { extras?: Record<string, unknown> };
+    }
+  )?.json;
+  const candidates = [
+    parserJson?.extras,
+    gltf.userData as Record<string, unknown> | undefined,
+    gltf.scene.userData as Record<string, unknown> | undefined,
+  ];
+
+  for (const extras of candidates) {
+    if (!extras || typeof extras !== "object") continue;
+    const source = typeof extras.source === "string" ? extras.source : undefined;
+    const unit = typeof extras.unit === "string" ? extras.unit : undefined;
+    const schemaVersion =
+      typeof extras.schemaVersion === "string"
+        ? extras.schemaVersion
+        : undefined;
+    const originalUnit =
+      typeof extras.originalUnit === "string" ? extras.originalUnit : undefined;
+    if (source || unit || schemaVersion || originalUnit) {
+      return { source, unit, schemaVersion, originalUnit };
+    }
+  }
+  return null;
+}
+
+// Streams the response body so a progress bar updates smoothly while the
+// transfer is in flight, then hands the assembled ArrayBuffer to
+// GLTFLoader.parseAsync. Per specs/frontend.md, progress never reaches 100%
+// until parseAsync resolves successfully.
 export async function loadGlb(
   url: string,
   opts: LoadOptions = {},
-): Promise<GLTF> {
+): Promise<LoadedGlb> {
+  if (opts.signal?.aborted) throw createAbortError();
+
+  opts.onStage?.("fetching");
   const res = await fetch(url, { signal: opts.signal });
   if (!res.ok) throw new Error(`读取文件失败（HTTP ${res.status}）`);
-  if (!res.body) throw new Error("无法读取文件内容");
+  if (!res.body) throw new Error("当前浏览器不支持流式读取响应体");
 
   const total = Number(res.headers.get("Content-Length") ?? 0);
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let received = 0;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    opts.signal?.throwIfAborted();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      received += value.byteLength;
-      const progress = total > 0
-        ? (received / total) * READ_PROGRESS_LIMIT
-        : received / (received + 1_000_000);
-      opts.onProgress?.(Math.min(READ_PROGRESS_LIMIT, progress));
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    while (true) {
+      if (opts.signal?.aborted) throw createAbortError();
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        received += value.byteLength;
+        if (opts.onProgress) {
+          if (total > 0) {
+            // Map streaming transfer into [0, 0.92] so 100% is reserved
+            // strictly for successful GLTFLoader.parseAsync completion.
+            opts.onProgress(Math.min(0.92, (received / total) * 0.92));
+          } else {
+            opts.onProgress(Math.min(0.92, received / (received + 1_000_000)));
+          }
+        }
+      }
     }
+  } finally {
+    opts.signal?.removeEventListener("abort", onAbort);
   }
+
+  if (opts.signal?.aborted) throw createAbortError();
+  if (received === 0) throw new Error("文件内容为空，无法解析为 GLB 模型");
 
   const buffer = new Uint8Array(received);
   let offset = 0;
@@ -59,13 +129,19 @@ export async function loadGlb(
     offset += c.byteLength;
   }
 
+  opts.onStage?.("parsing");
+  opts.onProgress?.(0.95);
+
   const gltf = await getLoader().parseAsync(buffer.buffer, "");
-  opts.signal?.throwIfAborted();
+  if (opts.signal?.aborted) throw createAbortError();
+
+  // Only report 100% once GLTFLoader.parseAsync has succeeded.
+  opts.onProgress?.(1);
 
   // GLTFLoader puts extras on the parent node only. For DWG-sourced glbs the
-  // Mesh / LineSegments live as children of a layer node, so the layer name
-  // would be invisible to picking and to per-object filters. Walk the scene
-  // and propagate the layer/layerColor down to drawable descendants.
+  // Mesh / LineSegments live as children of a layer node, so propagate
+  // layer / layerColor down to drawable descendants while preserving node-level
+  // attributes for upward lookup during picking.
   gltf.scene.traverse((obj) => {
     const data = obj.userData as Record<string, unknown>;
     if (!data || data.layer) return;
@@ -81,6 +157,8 @@ export async function loadGlb(
     }
   });
 
-  opts.onProgress?.(1);
-  return gltf;
+  return {
+    gltf,
+    meta: extractModelMeta(gltf),
+  };
 }
