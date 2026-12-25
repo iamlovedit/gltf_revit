@@ -61,6 +61,7 @@ AutoCAD 导出的模型会保留图层信息，可以在右侧图层面板中单
 | `src/Shared` | 两个导出器共用的 [GLB 构建代码与数据契约](specs/glb-contract.md) |
 | `src/draco_encoder_wrapper` | Draco 原生编码 DLL |
 | `src/web-viewer` | React + three.js Web 查看器 |
+| `src/ModelProcessor` | .NET 10 离线分块器，生成 3D Tiles 1.1 + GLB 和静态构件索引 |
 
 ## 🛠️ 源码编译
 
@@ -233,6 +234,42 @@ pnpm dev
 - 🔎 点击构件查看属性；
 - 👁️ 按图层显示或隐藏对象；
 - 🧰 使用底部工具栏切换视图、线框、隐藏、隔离和剖面框。
+
+### 从插件直接生成超大模型目录
+
+先构建插件和配套工具。工具需要 .NET 10 SDK、Node.js 和 pnpm，发布后运行需要 .NET 10 运行时，Draco 概览与本机预览还需要 Node.js。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build-model-tools.ps1
+```
+
+在 Revit 三维视图的导出命令或 AutoCAD 的 `EXPORTGLB` 中勾选 **超大模型 · 流式导出并生成 3D Tiles**。若提示选择处理器，选择 `output\ModelProcessor\ModelProcessor.exe`。也可以在原安装脚本命令后加 `-WithModelProcessor`，将工具放在插件旁。默认安装和单文件 GLB 可独立使用。
+
+选择新目录名，例如 `plant-v1.tiles`。构建完成后点 **启动预览**，或将目录部署到静态 HTTP 服务。关闭预览控制台即可停止本机服务。需要 CAD 实体级定位时开启属性、关闭 Draco。详见[流式导出和对照测试](docs/streaming-export.md)。
+
+需要反复发布同一项目时，再勾选 **跨批次复用几何、增量导出及断点续传**。先保存模型。下次使用同一源文件、Revit 视图和导出选项，选择新的目录名。中断后可以重新选择尚未生成的目标。请保留上一版目录以加快无改动重导。每次都会重新读取宿主，校验通过后复用批次和分块。
+
+本机缓存位于 `%LOCALAPPDATA%\GltfExporter\Incremental`，其中包含模型和允许导出的属性。关闭导出任务后可删除缓存，已发布目录仍可使用。首次建缓存会增加耗时和磁盘用量。详见[增量导出与实际模型测试](docs/incremental-export.md)。
+
+新版 Viewer 可读取 v1 和 v2 查询索引。发布到静态服务时请原样传输 `.bin` 文件。自动复用旋转、嵌套模块时关闭 Draco，CAD 还需保留属性。适用范围和测量结果见[索引压缩、增量导出和模块复用](docs/index-and-modules.md)。
+
+### 在浏览器流式查看超大模型
+
+在仓库根目录运行下列命令。第一次需要 .NET 10 SDK、Node.js 和 pnpm。把路径换成插件导出的 GLB 或包含一组源 GLB 的目录。脚本使用新目录保存数据，并打印仅本机可访问的预览链接。按 `Ctrl+C` 停止服务。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\view-model.ps1 -Path D:\models\plant.glb -Destination .\output\plant-v1 -Rebuild
+```
+
+首次打开即可看到从源几何生成的轮廓。滚轮围绕光标缩放，细节准备完成后平滑切换。旧版体块概览需用原 GLB 和新版处理器生成新目录。再次打开时直接使用已生成的目录，跳过离线转换。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\view-model.ps1 -Path .\output\plant-v1
+```
+
+已有 HTTP 部署时，在查看器点击 **3D Tiles** 并输入 `tileset.json` 地址。点击概览可放大局部，精细块到达后可点选、隐藏、隔离和剖切。**查找构件** 可直接定位尚未下载的对象。直接拖入单个 GLB 仍走原有加载流程。
+
+参见[引擎规格](specs/large-model-engine.md)和[命令、样本与实测](docs/large-model-engine.md)。
 
 ## ⚠️ 注意事项
 

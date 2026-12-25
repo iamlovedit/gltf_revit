@@ -38,6 +38,7 @@ const INACTIVE_CONSTANT = 1e10;
 interface ControllerDeps {
   scene: THREE.Scene;
   getModelRoot: () => THREE.Object3D;
+  getModelBounds: () => THREE.Box3;
   renderer: THREE.WebGLRenderer;
   getCamera: () => THREE.PerspectiveCamera | THREE.OrthographicCamera;
   domElement: HTMLElement;
@@ -145,6 +146,10 @@ export class SectionBoxController {
 
   isEnabled() {
     return this.enabled;
+  }
+
+  getBounds() {
+    return this.enabled ? new THREE.Box3(this.min, this.max) : null;
   }
 
   isFrameVisible() {
@@ -283,15 +288,13 @@ export class SectionBoxController {
   private initBoundsFromModel(): boolean {
     const deps = this.deps;
     if (!deps) return false;
-    const root = deps.getModelRoot();
-    root.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(root);
+    const box = deps.getModelBounds();
     if (!isFinite(box.min.x) || box.isEmpty()) return false;
     const diag = box.getSize(new THREE.Vector3()).length();
     const pad = Math.max(diag * 0.005, 0.01);
     this.min.copy(box.min).subScalar(pad);
     this.max.copy(box.max).addScalar(pad);
-    this.minGap = Math.max(diag * 0.01, 0.02);
+    this.minGap = Math.max(Math.min(diag * 0.01, 0.1), 0.02);
     return true;
   }
 

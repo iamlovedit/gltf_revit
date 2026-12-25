@@ -11,6 +11,8 @@ namespace RevitGltfExporter.UI
         {
             InitializeComponent();
             _options = options;
+            LargeModelCheckBox.IsChecked = options.LargeModel;
+            IncrementalCheckBox.IsChecked = options.Incremental;
             EnableDracoCheckBox.IsChecked = options.EnableDraco;
             CompressionLevelTextBox.Text = options.DracoCompressionLevel.ToString();
             IncludePropertiesCheckBox.IsChecked = options.IncludeProperties;
@@ -24,6 +26,8 @@ namespace RevitGltfExporter.UI
                 _options.DracoCompressionLevel = System.Math.Max(0, System.Math.Min(10, level));
             }
             _options.IncludeProperties = IncludePropertiesCheckBox.IsChecked == true;
+            _options.LargeModel = LargeModelCheckBox.IsChecked == true;
+            _options.Incremental = _options.LargeModel && IncrementalCheckBox.IsChecked == true;
             DialogResult = true;
             Close();
         }

@@ -16,6 +16,8 @@ param(
 
     [switch]$UseLocalRevitReferences,
 
+    [switch]$WithModelProcessor,
+
     [string]$AutoCadInstallPath = ""
 )
 
@@ -308,6 +310,9 @@ try {
     Invoke-Checked -FilePath "powershell" -Arguments @("-ExecutionPolicy", "Bypass", "-File", $DracoBuildScript, "-Config", $Configuration) -FailureMessage "Draco encoder build failed."
 
     $msbuild = Resolve-MSBuild
+    if ($WithModelProcessor) {
+        & (Join-Path $PSScriptRoot "build-model-tools.ps1")
+    }
 
     if ($Target -eq "Revit" -or $Target -eq "Both") {
         if (-not $UseLocalRevitReferences -and (-not [string]::IsNullOrWhiteSpace($RevitInstallPath) -or $RevitInstallPaths.Count -gt 0)) {
@@ -324,6 +329,9 @@ try {
                 $properties["RevitInstallPath"] = $hostPath
             }
             Build-Solution -MSBuildPath $msbuild -SolutionPath $RevitProject -AdditionalProperties $properties
+            if ($WithModelProcessor) {
+                Copy-Item -LiteralPath (Join-Path $OutputRoot "ModelProcessor") -Destination (Join-Path $OutputRoot "Revit$year") -Recurse -Force
+            }
             Install-RevitPlugin -Year $year -HostPath $hostPath
         }
     }
@@ -335,6 +343,9 @@ try {
         }
 
         Build-Solution -MSBuildPath $msbuild -SolutionPath $AutoCadSolution -AdditionalProperties $properties
+        if ($WithModelProcessor) {
+            Copy-Item -LiteralPath (Join-Path $OutputRoot "ModelProcessor") -Destination (Join-Path (Get-AutoCadBundleDir) "Contents") -Recurse -Force
+        }
         Install-AutoCadPlugin
     }
 

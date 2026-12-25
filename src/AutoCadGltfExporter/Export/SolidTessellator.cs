@@ -13,69 +13,30 @@ namespace AutoCadGltfExporter.Export
     // Region / Body / (solid-fill Hatch). Mesh() handles SubDMesh / PolygonMesh.
     internal class SolidTessellator
     {
-        private readonly double _unitScale;
-
-        public SolidTessellator(double unitScale)
+        public sealed class DrawException : Exception
         {
-            _unitScale = unitScale;
+            internal DrawException(Exception inner) : base("AutoCAD WorldDraw failed: " + inner.Message, inner) { }
         }
 
         public TessellationResult Tessellate(Entity entity)
         {
-            var sink = new CaptureGeometry();
-            var drawer = new CaptureDraw(sink);
-
-            // WorldDraw returns true when the geometry was drawn; ignore.
-            entity.WorldDraw(drawer);
-
-            var positions = new List<float>(sink.Vertices.Count * 3);
-            var normals = new List<float>(sink.Vertices.Count * 3);
-            foreach (var v in sink.Vertices)
+            using (var sink = new CaptureGeometry())
+            using (var drawer = new CaptureDraw(sink))
             {
-                float x, y, z;
-                DwgUnitConverter.ToGltfPoint(v, _unitScale, out x, out y, out z);
-                positions.Add(x);
-                positions.Add(y);
-                positions.Add(z);
+                try { entity.WorldDraw(drawer); }
+                catch (NullReferenceException ex)
+                {
+                    // Some native drawables request a graphics context unavailable in Core Console.
+                    throw new DrawException(ex);
+                }
+                // Positions and normals are produced once in AppendMesh, after transformation.
+                return new TessellationResult { RawPositions = sink.Vertices, Indices = sink.Indices };
             }
-
-            // Compute per-vertex normals by accumulating face normals (area-weighted).
-            var tmpNormals = new Vector3d[sink.Vertices.Count];
-            for (int i = 0; i < sink.Indices.Count; i += 3)
-            {
-                var a = sink.Vertices[sink.Indices[i]];
-                var b = sink.Vertices[sink.Indices[i + 1]];
-                var c = sink.Vertices[sink.Indices[i + 2]];
-                var faceN = (b - a).CrossProduct(c - a);
-                tmpNormals[sink.Indices[i]] = tmpNormals[sink.Indices[i]].Add(faceN);
-                tmpNormals[sink.Indices[i + 1]] = tmpNormals[sink.Indices[i + 1]].Add(faceN);
-                tmpNormals[sink.Indices[i + 2]] = tmpNormals[sink.Indices[i + 2]].Add(faceN);
-            }
-            foreach (var n in tmpNormals)
-            {
-                var len = n.Length;
-                var nn = len > 1e-12 ? n / len : Vector3d.ZAxis;
-                float nx, ny, nz;
-                DwgUnitConverter.ToGltfNormal(nn, out nx, out ny, out nz);
-                normals.Add(nx);
-                normals.Add(ny);
-                normals.Add(nz);
-            }
-
-            return new TessellationResult
-            {
-                RawPositions = sink.Vertices,
-                Positions = positions,
-                Normals = normals,
-                Indices = sink.Indices
-            };
         }
 
         public class TessellationResult
         {
             public List<Point3d> RawPositions;
-            public List<float> Positions;
-            public List<float> Normals;
             public List<int> Indices;
             public bool IsEmpty => Indices == null || Indices.Count == 0;
         }

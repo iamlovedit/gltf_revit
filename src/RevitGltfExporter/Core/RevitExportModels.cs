@@ -26,6 +26,8 @@ namespace RevitGltfExporter.Core
     public sealed class RevitElementData
     {
         public string ElementId { get; set; }
+        public string InstancePath { get; set; }
+        public double[] Matrix { get; set; }
         public string Name { get; set; }
         public string Category { get; set; }
         public string Family { get; set; }

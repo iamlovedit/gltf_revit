@@ -17,7 +17,6 @@ export function Viewer({ url, loadNonce, onReady, onRegisterAbort }: Props) {
   const setProgress = useViewerStore((s) => s.setProgress);
   const setLoading = useViewerStore((s) => s.setLoading);
   const setLoadStage = useViewerStore((s) => s.setLoadStage);
-  const setError = useViewerStore((s) => s.setError);
   const setHasModel = useViewerStore((s) => s.setHasModel);
   const setModelMeta = useViewerStore((s) => s.setModelMeta);
   const setSelected = useViewerStore((s) => s.setSelected);
@@ -57,6 +56,8 @@ export function Viewer({ url, loadNonce, onReady, onRegisterAbort }: Props) {
     }
 
     const ctl = new AbortController();
+    const tracing = new URLSearchParams(window.location.search).get("trace") === "1";
+    const mark = (name:string) => { if (tracing) performance.mark("viewer-" + name); };
     let cancelled = false;
 
     const cancelCurrent = () => {
@@ -67,28 +68,39 @@ export function Viewer({ url, loadNonce, onReady, onRegisterAbort }: Props) {
 
     (async () => {
       mgr.clearModel();
-      resetModelState();
-      setLoading(true);
-      setLoadStage("fetching");
-      setProgress(0);
-      setError(null);
+      useViewerStore.getState().beginLoad();
+      mark("open");
+      let failure: string | undefined;
       try {
+        if (!url.startsWith("blob:")) {
+          await mgr.openTiles(url, (stats) => {
+            if (!cancelled) useViewerStore.getState().setStreaming(stats);
+          });
+          if (cancelled) return;
+          setModelMeta({ source: "3D Tiles 1.1", unit: "meter" });
+          if (mgr.stream?.meta.datasetId) useViewerStore.getState().setFileInfo(mgr.stream.meta.datasetId,null);
+          setLayers(mgr.getLayers());
+          setHasModel(true);
+          return;
+        }
         const { gltf, meta } = await loadGlb(url, {
           signal: ctl.signal,
           onProgress: (p) => {
             if (!cancelled) setProgress(p);
           },
           onStage: (stage) => {
-            if (!cancelled) setLoadStage(stage);
+            if (!cancelled) { mark(stage); setLoadStage(stage); }
           },
         });
         if (cancelled) return;
 
         setLoadStage("building");
+        mark("building");
         await mgr.addGltfProgressively(gltf, () => cancelled);
         if (cancelled) return;
 
         setModelMeta(meta);
+        mark("mounted");
         setHasModel(true);
         setLayers(mgr.getLayers());
       } catch (err) {
@@ -103,12 +115,12 @@ export function Viewer({ url, loadNonce, onReady, onRegisterAbort }: Props) {
           console.error(err);
           mgr.clearModel();
           setHasModel(false);
-          setError(`模型加载失败：${msg}`);
+          failure = `模型加载失败：${msg}`;
+          useViewerStore.getState().setStreaming(null);
         }
       } finally {
         if (!cancelled) {
-          setLoading(false);
-          setLoadStage("idle");
+          useViewerStore.getState().finishLoad(failure);
         }
       }
     })();
@@ -128,7 +140,7 @@ export function Viewer({ url, loadNonce, onReady, onRegisterAbort }: Props) {
 // `object.userData`). Supports Revit elements (elementId / parameters),
 // AutoCAD block instances (handle / layer / xdata / extDict), and AutoCAD
 // layer buckets (layer / layerColor / entities).
-function resolveExtras(target: THREE.Object3D): ElementProps | null {
+export function resolveExtras(target: THREE.Object3D): ElementProps | null {
   let obj: THREE.Object3D | null = target;
   let merged: ElementProps | null = null;
 
@@ -151,11 +163,11 @@ function resolveExtras(target: THREE.Object3D): ElementProps | null {
         : undefined;
 
       const candidate: ElementProps = {
+        placement: typeof data.placement === "string" ? data.placement : undefined,
         elementId:
-          typeof data.elementId === "string" ||
-          typeof data.elementId === "number"
+          typeof data.elementId === "string"
             ? data.elementId
-            : undefined,
+            : Number.isSafeInteger(data.elementId) ? String(data.elementId) : undefined,
         handle: typeof data.handle === "string" ? data.handle : undefined,
         category: typeof data.category === "string" ? data.category : undefined,
         family: typeof data.family === "string" ? data.family : undefined,
@@ -179,6 +191,7 @@ function resolveExtras(target: THREE.Object3D): ElementProps | null {
         // Fill missing metadata from parent layer/group node (e.g. entities on
         // the DWG layer node when clicking a child mesh/line primitive).
         merged = {
+          placement: merged.placement ?? candidate.placement,
           elementId: merged.elementId ?? candidate.elementId,
           handle: merged.handle ?? candidate.handle,
           category: merged.category ?? candidate.category,

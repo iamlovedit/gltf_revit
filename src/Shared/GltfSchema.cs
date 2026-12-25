@@ -55,7 +55,7 @@ namespace GltfExporter.Shared
         [JsonProperty("children", NullValueHandling = NullValueHandling.Ignore)]
         public List<int> Children { get; set; }
         [JsonProperty("matrix", NullValueHandling = NullValueHandling.Ignore)]
-        public float[] Matrix { get; set; }
+        public double[] Matrix { get; set; }
         [JsonProperty("extras", NullValueHandling = NullValueHandling.Ignore)]
         public object Extras { get; set; }
     }

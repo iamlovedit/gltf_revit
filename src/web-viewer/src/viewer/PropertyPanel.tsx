@@ -152,6 +152,12 @@ export function PropertyPanel({ sceneManager }: Props) {
           onCopy={(v) => handleCopy("elementId", v)}
         />
         <PropRow
+          label="放置标识"
+          value={selected.placement}
+          copied={copiedKey === "placement"}
+          onCopy={(v) => handleCopy("placement", v)}
+        />
+        <PropRow
           label="句柄 (Handle)"
           value={handle}
           mono

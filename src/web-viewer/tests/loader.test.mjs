@@ -39,7 +39,7 @@ for (const length of [glb.length, undefined, 1]) {
         const headers = length ? { "Content-Length": String(length) } : {};
         t.mock.method(globalThis, "fetch", async () => new Response(glb, { headers }));
         const progress = [];
-        const { scene } = await loadGlb("model.glb", { onProgress: p => progress.push(p) });
+        const { gltf: { scene } } = await loadGlb("model.glb", { onProgress: p => progress.push(p) });
         assert.ok(progress.length >= 2);
         assert.ok(progress.slice(0, -1).every(p => p > 0 && p <= 0.95));
         assert.equal(progress.at(-1), 1);
@@ -84,12 +84,12 @@ test("HTTP failures include status and a retry resets stale state", async (t) =>
     state().beginLoad();
     await assert.rejects(loadGlb("model.glb"), /HTTP 503/);
     state().finishLoad("HTTP 503");
-    assert.equal(state().loadError, "HTTP 503");
+    assert.equal(state().error, "HTTP 503");
     assert.equal(state().loading, false);
     state().setSelected({ elementId: id });
     state().setLayers([{ name: "old" }]);
     state().beginLoad();
-    assert.equal(state().loadError, null);
+    assert.equal(state().error, null);
     assert.equal(state().selected, null);
     assert.deepEqual(state().layers, []);
     assert.equal(state().progress, 0);

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Viewer } from "./viewer/Viewer";
+import { TileAddress, TileControls, tilesUrl } from "./viewer/TileControls";
 import { SidePanel } from "./viewer/SidePanel";
 import { PerformanceOverlay } from "./viewer/PerformanceOverlay";
 import { BottomToolbar } from "./viewer/BottomToolbar";
@@ -51,6 +52,8 @@ export default function App() {
   const [loadNonce, setLoadNonce] = useState(0);
   const [sceneManager, setSceneManager] = useState<SceneManager | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [addressOpen, setAddressOpen] = useState(false);
+  const tiles = !!url && !url.startsWith("blob:");
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortLoadRef = useRef<(() => void) | null>(null);
@@ -78,7 +81,7 @@ export default function App() {
   // Revoke any remaining object URL when App unmounts.
   useEffect(() => {
     return () => {
-      if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+      if (urlRef.current?.startsWith("blob:")) URL.revokeObjectURL(urlRef.current);
     };
   }, []);
 
@@ -96,7 +99,8 @@ export default function App() {
         setError(`不支持的文件格式「${file.name}」，请选择 .glb 文件。`);
         return;
       }
-      if (urlRef.current) {
+      setAddressOpen(false);
+      if (urlRef.current?.startsWith("blob:")) {
         URL.revokeObjectURL(urlRef.current);
       }
       const nextUrl = URL.createObjectURL(file);
@@ -120,9 +124,30 @@ export default function App() {
     fileInputRef.current?.click();
   };
 
+  const openTiles = useCallback((nextUrl: string) => {
+    if (urlRef.current?.startsWith("blob:")) URL.revokeObjectURL(urlRef.current);
+    setAddressOpen(false);
+    const path = new URL(nextUrl).pathname.split("/");
+    setFileInfo(path[path.length - 2] || "tileset.json", null);
+    setError(null);
+    setUrl(nextUrl);
+    setLoadNonce(n => n + 1);
+  }, [setError, setFileInfo]);
+
+  useEffect(() => {
+    const value = new URLSearchParams(window.location.search).get("tileset");
+    if (!value) return;
+    try {
+      openTiles(tilesUrl(value));
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }, [openTiles, setError]);
+
   const handleCancelLoad = () => {
     abortLoadRef.current?.();
-    if (urlRef.current) {
+    setAddressOpen(false);
+    if (urlRef.current?.startsWith("blob:")) {
       URL.revokeObjectURL(urlRef.current);
       urlRef.current = null;
     }
@@ -316,8 +341,10 @@ export default function App() {
           onClick={triggerFilePicker}
         >
           <IconFolderOpen size={15} />
-          <span>{hasModel ? "更换模型" : "打开 .glb"}</span>
+          <span>打开 .glb</span>
         </button>
+        {hasModel && <button type="button" className="btn-ghost" aria-expanded={addressOpen}
+          onClick={() => setAddressOpen(!addressOpen)}>3D Tiles</button>}
 
         {fileName && (
           <>
@@ -359,17 +386,22 @@ export default function App() {
         </button>
       </header>
 
+      {addressOpen && hasModel ? <div className="glass-panel tiles-panel">
+        <TileAddress initial={tiles ? url! : ""} onOpen={openTiles} />
+      </div> : tiles && hasModel && sceneManager &&
+        <TileControls key={loadNonce} manager={sceneManager} onClose={handleCancelLoad} />}
+
       {/* Non-blocking Loading Progress Card */}
       {loading && (
         <div className="glass-panel loading-card" role="status" aria-live="polite">
           <div className="loading-header">
             <span className="loading-stage">
-              {STAGE_TEXT[loadStage] || "正在加载…"}
+              {tiles ? "正在载入空间目录与首屏…" : STAGE_TEXT[loadStage] || "正在加载…"}
             </span>
             <div className="loading-right">
-              <span className="loading-pct">
+              {!tiles && <span className="loading-pct">
                 {Math.round(progress * 100)}%
-              </span>
+              </span>}
               <button
                 type="button"
                 className="btn-ghost"
@@ -380,12 +412,12 @@ export default function App() {
               </button>
             </div>
           </div>
-          <div className="progress-track">
+          {!tiles && <div className="progress-track">
             <div
               className="progress-fill"
               style={{ width: `${Math.max(4, Math.round(progress * 100))}%` }}
             />
-          </div>
+          </div>}
         </div>
       )}
 
@@ -423,10 +455,9 @@ export default function App() {
             <div className="empty-icon-wrap">
               <IconUpload size={26} />
             </div>
-            <h2 className="empty-title">拖放或打开 .glb 模型</h2>
+            <h2 className="empty-title">打开 BIM 模型</h2>
             <p className="empty-desc">
-              支持 Revit 与 AutoCAD 导出的 glTF 2.0 二进制模型（含 Draco
-              压缩、构件属性与图层信息），完全在浏览器本地解析。
+              拖放 Revit 或 AutoCAD 导出的 GLB 文件，或通过 3D Tiles 按视野加载大型项目。
             </p>
             <button
               type="button"
@@ -437,6 +468,7 @@ export default function App() {
               <IconFolderOpen size={16} />
               <span>选择本地 .glb 文件</span>
             </button>
+            <TileAddress initial={tiles ? url! : ""} onOpen={openTiles}/>
             <div className="empty-hints">
               <span className="empty-hint-chip">左键拖动 · 旋转</span>
               <span className="empty-hint-chip">中 / 右键 · 平移</span>

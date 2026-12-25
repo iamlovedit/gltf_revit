@@ -1,14 +1,14 @@
 <Window x:Class="AutoCadGltfExporter.UI.ExportOptionsWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Export GLB Options" Height="280" Width="380"
+        Title="Export GLB Options" SizeToContent="Height" Width="409"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize">
     <Grid Margin="16">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
@@ -19,6 +19,17 @@
             <TextBox x:Name="CompressionLevelTextBox" Width="60" Text="7"/>
         </StackPanel>
         <CheckBox Grid.Row="2" x:Name="IncludePropertiesCheckBox" Content="Include entity handles &amp; XData in extras" Margin="0,0,0,12"/>
+
+        <StackPanel Grid.Row="3" Margin="0,4,0,22">
+            <CheckBox x:Name="LargeModelCheckBox" Content="超大模型 · 流式导出并生成 3D Tiles" />
+            <TextBlock Margin="19,5,0,0" TextWrapping="Wrap" Foreground="DimGray"
+                       Text="勾选后会创建新的 .tiles 目录，需要独立的 ModelProcessor。默认导出单个 GLB。" />
+            <CheckBox x:Name="IncrementalCheckBox" Margin="19,12,0,0"
+                      IsEnabled="{Binding IsChecked, ElementName=LargeModelCheckBox}"
+                      Content="跨批次复用几何、增量导出及断点续传" />
+            <TextBlock Margin="38,4,0,0" TextWrapping="Wrap" Foreground="DimGray"
+                       Text="在本机缓存模型和已导出的属性。再次导出同一模型时会校验并复用已完成的批次。" />
+        </StackPanel>
 
         <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right">
             <Button x:Name="OkButton" Content="Export" Width="88" Height="28" Margin="0,0,8,0" IsDefault="True" Click="OnOk"/>

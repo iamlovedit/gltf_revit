@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <TargetFramework>net10.0</TargetFramework>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <Nullable>enable</Nullable>
+        <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    </PropertyGroup>
+    <ItemGroup>
+        <None Update="decode-overview.cjs" CopyToOutputDirectory="PreserveNewest" />
+        <None Include="../web-viewer/node_modules/three/examples/jsm/libs/draco/gltf/draco_decoder.wasm"
+              Condition="Exists('../web-viewer/node_modules/three/examples/jsm/libs/draco/gltf/draco_decoder.wasm')"
+              Link="draco_decoder.wasm" CopyToOutputDirectory="PreserveNewest" />
+        <None Include="../web-viewer/node_modules/three/examples/jsm/libs/draco/gltf/draco_wasm_wrapper.js"
+              Condition="Exists('../web-viewer/node_modules/three/examples/jsm/libs/draco/gltf/draco_wasm_wrapper.js')"
+              Link="draco_wasm_wrapper.cjs" CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+</Project>

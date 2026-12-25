@@ -19,12 +19,19 @@ namespace AutoCadGltfExporter.Export
         private readonly Database _db;
         private readonly ExportOptions _options;
         private readonly Editor _editor;
-        private readonly GltfBuilder _builder = new GltfBuilder();
-        private readonly MaterialBuilder _materials;
-        private readonly LineBuilder _lines;
+        private GltfBuilder _builder;
+        private MaterialBuilder _materials;
+        private LineBuilder _lines;
+        private readonly StreamingExport _stream;
+        private MeshTemplateCache _templates;
+        private long _looseBytes;
+        private int _entries;
+        private readonly Dictionary<(ObjectId, int), int> _expanded = new Dictionary<(ObjectId, int), int>();
+        private readonly Dictionary<ObjectId, Dictionary<string, object>> _leafProperties =
+            new Dictionary<ObjectId, Dictionary<string, object>>();
         private readonly SolidTessellator _tessellator;
         private readonly CurveSampler _sampler;
-        private readonly BlockRefHandler _blockHandler = new BlockRefHandler();
+        private BlockRefHandler _blockHandler;
 
         private readonly Dictionary<string, LayerBucket> _byLayer = new Dictionary<string, LayerBucket>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, RgbColor> _layerColors = new Dictionary<string, RgbColor>(StringComparer.OrdinalIgnoreCase);
@@ -32,17 +39,34 @@ namespace AutoCadGltfExporter.Export
         private readonly double _unitScale;
 
         public DwgExportContext(Database db, ExportOptions options, Editor editor)
+            : this(db, options, editor, null) { }
+
+        public DwgExportContext(Database db, ExportOptions options, Editor editor, StreamingExport stream)
         {
+            _stream = stream;
             _db = db;
             _options = options;
             _editor = editor;
-            _materials = new MaterialBuilder(_builder);
-            _lines = new LineBuilder(_builder);
             _unitScale = DwgUnitConverter.UnitFactorToMeters(_db.Insunits);
-            _tessellator = new SolidTessellator(_unitScale);
+            _tessellator = new SolidTessellator();
             // Chord height in drawing units: convert from meters back through unit scale.
             _sampler = new CurveSampler(0.005 / Math.Max(_unitScale, 1e-9));
 
+            StartBatch();
+        }
+
+        private void StartBatch()
+        {
+            _builder = new GltfBuilder();
+            _materials = new MaterialBuilder(_builder);
+            _lines = new LineBuilder(_builder);
+            _blockHandler = new BlockRefHandler();
+            _templates = new MeshTemplateCache();
+            _expanded.Clear();
+            _leafProperties.Clear();
+            _byLayer.Clear();
+            _looseBytes = 0;
+            _entries = 0;
             _builder.Root.Extras = new Dictionary<string, object>
             {
                 { "schemaVersion", "1.0.0" },
@@ -64,33 +88,75 @@ namespace AutoCadGltfExporter.Export
 
                 int processed = 0;
                 int skipped = 0;
+                var ids = new List<ObjectId>(StreamingExport.BatchLimit);
                 foreach (ObjectId id in ms)
                 {
-                    var entity = tr.GetObject(id, OpenMode.ForRead) as Entity;
-                    if (entity == null) { skipped++; continue; }
-                    if (!entity.Visible) { skipped++; continue; }
+                    ids.Add(id);
+                    if (ids.Count < StreamingExport.BatchLimit) continue;
+                    ReadBatch(ids, tr, rootContext, ref processed, ref skipped);
+                    ids.Clear();
+                }
+                if (ids.Count > 0) ReadBatch(ids, tr, rootContext, ref processed, ref skipped);
+                EmitLayerNodes();
+                _stream?.WriteBatch(_builder);
+                tr.Commit();
+                _editor?.WriteMessage("\nProcessed {0} entities ({1} skipped).\n", processed, skipped);
+            }
+        }
 
+        private void ReadBatch(List<ObjectId> ids, Transaction outer, EntityContext context, ref int processed, ref int skipped)
+        {
+            // The outer transaction keeps the ModelSpace enumerator alive. Release the
+            // native wrappers for each group as well as flushing managed vertex lists.
+            using (var scope = _stream == null ? null : _db.TransactionManager.StartOpenCloseTransaction())
+            {
+                var tr = scope ?? outer;
+                foreach (var id in ids)
+                {
+                    var entity = tr.GetObject(id, OpenMode.ForRead) as Entity;
+                    if (entity == null || !entity.Visible)
+                    {
+                        skipped++;
+                        _stream?.Skip($"{id.Handle} invisible or unavailable");
+                        continue;
+                    }
                     try
                     {
-                        ProcessEntityToScene(entity, tr, rootContext);
+                        ProcessEntityToScene(entity, tr, context);
                         processed++;
+                    }
+                    catch (OperationCanceledException) when (_stream?.CancellationRequested == true) { throw; }
+                    catch (Exception ex) when (_stream == null || ex is Autodesk.AutoCAD.Runtime.Exception ||
+                        ex is SolidTessellator.DrawException)
+                    {
+                        skipped++;
+                        _stream?.Skip($"{id.Handle} {entity.GetType().Name} {ex.Message}");
+                        _editor?.WriteMessage("\n[skip {0}] {1}: {2}\n",
+                            id.Handle.Value.ToString("X"), entity.GetType().Name, ex.Message);
                     }
                     catch (Exception ex)
                     {
-                        skipped++;
-                        _editor?.WriteMessage("\n[skip {0}] {1}: {2}\n",
-                            id.Handle.Value.ToString("X"),
-                            entity.GetType().Name,
-                            ex.Message);
+                        throw new InvalidOperationException($"Cannot export entity {id.Handle} ({entity.GetType().Name}).", ex);
                     }
+                    FlushIfFull(id, context);
                 }
-
-                EmitLayerNodes();
-                tr.Commit();
-
-                _editor?.WriteMessage("\nProcessed {0} entities ({1} skipped) across {2} layers.\n",
-                    processed, skipped, _byLayer.Count);
             }
+        }
+
+        private void FlushIfFull(ObjectId id, EntityContext context)
+        {
+            if (_stream == null || !_stream.EndRecord(_entries, _looseBytes + _templates.Bytes,
+                context.InstancePath, _stream.Incremental ? id.Handle.Value.ToString("X") : null)) return;
+            FlushBatch();
+        }
+
+        private void FlushBatch()
+        {
+            if (_entries == 0) return;
+            EmitLayerNodes();
+            _stream.WriteBatch(_builder);
+            if (_stream.CancellationRequested) throw new OperationCanceledException();
+            StartBatch();
         }
 
         public void WriteGlb(string path) => _builder.WriteGlbAtomically(path);
@@ -138,8 +204,9 @@ namespace AutoCadGltfExporter.Export
             }
         }
 
-        private void ProcessSolidToScene(Entity entity, Transaction tr, EntityContext context)
+        private void ProcessSolidToScene(Entity entity, Transaction tr, EntityContext context, Entity owner = null)
         {
+            if (owner == null && TryExpandedInstance(entity, tr, context)) return;
             var result = _tessellator.Tessellate(entity);
             if (result.IsEmpty) return;
 
@@ -148,12 +215,15 @@ namespace AutoCadGltfExporter.Export
             var matIdx = ResolveMaterial(state.Color);
 
             var primBucket = GetOrCreateMeshBucket(bucket.Triangles, matIdx);
+            int first = primBucket.Indices.Count;
             AppendMesh(primBucket, result, context.Transform);
-            AddEntityExtras(bucket, entity, tr);
+            _looseBytes += 24L * result.RawPositions.Count + 4L * result.Indices.Count;
+            AddEntityExtras(bucket, owner ?? entity, tr, context, primBucket, first);
         }
 
-        private void ProcessCurveToScene(Curve curve, Transaction tr, EntityContext context)
+        private void ProcessCurveToScene(Curve curve, Transaction tr, EntityContext context, Entity owner = null)
         {
+            if (owner == null && TryExpandedInstance(curve, tr, context)) return;
             var pts = _sampler.Sample(curve);
             if (pts == null || pts.Count < 2) return;
 
@@ -162,8 +232,10 @@ namespace AutoCadGltfExporter.Export
             var matIdx = ResolveMaterial(state.Color);
 
             var primBucket = GetOrCreateMeshBucket(bucket.Lines, matIdx);
+            int first = primBucket.Indices.Count;
             AppendPolyline(primBucket, pts, context.Transform);
-            AddEntityExtras(bucket, curve, tr);
+            _looseBytes += 12L * pts.Count + 8L * (pts.Count - 1);
+            AddEntityExtras(bucket, owner ?? curve, tr, context, primBucket, first);
         }
 
         private void ProcessAnnotationToScene(Entity entity, Transaction tr, EntityContext context)
@@ -195,7 +267,7 @@ namespace AutoCadGltfExporter.Export
                     }
                     else if (child is Curve childCurve)
                     {
-                        ProcessCurveToScene(childCurve, tr, explodedContext);
+                        ProcessCurveToScene(childCurve, tr, explodedContext, entity);
                     }
                     else if (child is Solid solid2d)
                     {
@@ -203,7 +275,7 @@ namespace AutoCadGltfExporter.Export
                     }
                     else if (child is Region)
                     {
-                        ProcessSolidToScene(child, tr, explodedContext);
+                        ProcessSolidToScene(child, tr, explodedContext, entity);
                     }
                 }
             }
@@ -232,8 +304,10 @@ namespace AutoCadGltfExporter.Export
             var bucket = GetOrCreateBucket(originState.LayerName);
             var matIdx = ResolveMaterial(originState.Color);
             var pb = GetOrCreateMeshBucket(bucket.Triangles, matIdx);
+            int first = pb.Indices.Count;
             AppendFilledSolid(pb, solid, context.Transform);
-            AddEntityExtras(bucket, origin, tr);
+            _looseBytes += 120;
+            AddEntityExtras(bucket, origin, tr, context, pb, first);
         }
 
         private void ProcessBlockReferenceToScene(BlockReference br, Transaction tr, EntityContext context)
@@ -247,7 +321,15 @@ namespace AutoCadGltfExporter.Export
                 var childContext = CreateBlockContext(br, btr, context, state);
                 if (childContext == null) return;
 
-                ProcessBlockContentsToScene(btr, tr, childContext);
+                // An ordinary single-mesh block already uses a shared definition.
+                // Consider multi-entity expanded blocks only with exact handles.
+                bool module = _stream != null && _options.IncludeProperties && !_options.EnableDraco &&
+                    !br.ObjectId.IsNull && !br.IsDynamicBlock && br.AttributeCollection.Count == 0 &&
+                    GetBlockAnalysis(btr, tr).RepeatedModule &&
+                    _stream.BeginModule(GetBlockKey(btr), childContext.InstancePath,
+                        DwgUnitConverter.InstanceMatrix(childContext.Transform, _unitScale), FlushBatch);
+                try { ProcessBlockContentsToScene(btr, tr, childContext); }
+                finally { if (module) _stream.EndModule(FlushBatch); }
                 return;
             }
 
@@ -259,10 +341,13 @@ namespace AutoCadGltfExporter.Export
             {
                 Name = SafeName(br),
                 Mesh = meshIdx.Value,
-                Matrix = DwgUnitConverter.ToGltfMatrix(context.Transform * br.BlockTransform, _unitScale),
+                Matrix = DwgUnitConverter.InstanceMatrix(context.Transform * br.BlockTransform, _unitScale),
                 Extras = DwgPropertyCollector.Collect(br, tr, _options.IncludeProperties)
             };
+            if (context.InstancePath.Length > 0 && node.Extras is Dictionary<string, object> metadata)
+                metadata["instancePath"] = context.InstancePath;
             bucket.InstanceNodes.Add(node);
+            _entries++;
         }
 
         private void ProcessBlockContentsToScene(BlockTableRecord btr, Transaction tr, EntityContext context)
@@ -272,6 +357,7 @@ namespace AutoCadGltfExporter.Export
                 var child = tr.GetObject(id, OpenMode.ForRead) as Entity;
                 if (child == null || !child.Visible) continue;
                 ProcessEntityToScene(child, tr, context);
+                FlushIfFull(id, context);
             }
         }
 
@@ -298,12 +384,76 @@ namespace AutoCadGltfExporter.Export
             ProcessBlockContentsToTemplate(btr, tr, rootContext, inner);
             if (inner.Triangles.Count == 0 && inner.Lines.Count == 0) return null;
 
-            var mesh = new GltfMesh { Name = "block_" + btr.Name };
-            EmitTriangleBuckets(mesh, inner.Triangles);
-            EmitLineBuckets(mesh, inner.Lines);
-            if (mesh.Primitives.Count == 0) return null;
+            return TemplateMesh("block_" + btr.Name, inner);
+        }
 
-            return _builder.AddMesh(mesh);
+        private int TemplateMesh(string name, MeshBuckets inner)
+        {
+            int Emit()
+            {
+                var mesh = new GltfMesh { Name = name };
+                EmitTriangleBuckets(mesh, inner.Triangles);
+                EmitLineBuckets(mesh, inner.Lines);
+                return _builder.AddMesh(mesh);
+            }
+            if (_stream == null) return Emit();
+            var parts = CollectParts(inner.Triangles, inner.Lines);
+            return _templates.GetOrAdd(parts, () => _stream.AddMesh(_builder, name, parts, Emit));
+        }
+
+        private List<MeshPart> CollectParts(List<MeshPrimitiveBucket> triangles, List<MeshPrimitiveBucket> lines)
+        {
+            var parts = new List<MeshPart>();
+            foreach (var p in triangles)
+            {
+                if (p.Indices.Count == 0) continue;
+                if (!_options.EnableDraco) p.Ordinal = parts.Count;
+                parts.Add(new MeshPart(GltfPrimitiveMode.Triangles, p.Material, p.Positions, p.Normals, null, p.Indices));
+            }
+            foreach (var p in lines)
+            {
+                if (p.Indices.Count == 0) continue;
+                p.Ordinal = parts.Count;
+                parts.Add(new MeshPart(GltfPrimitiveMode.Lines, p.Material, p.Positions, p.Normals, null, p.Indices));
+            }
+            return parts;
+        }
+
+        // An inherited block must still be expanded by layer and child handle. Only its
+        // resolved leaves are reusable, and only for the same effective material.
+        private bool TryExpandedInstance(Entity entity, Transaction tr, EntityContext context)
+        {
+            if (_stream == null || !_options.IncludeProperties || context.BlockDepth == 0 ||
+                entity.ObjectId.IsNull || !context.Transform.IsScaledOrtho()) return false;
+
+            var state = ResolveEntityState(entity, context);
+            int slot = ResolveMaterial(state.Color);
+            var key = (entity.ObjectId, slot);
+            if (!_expanded.TryGetValue(key, out int mesh))
+            {
+                var inner = new MeshBuckets();
+                var local = new EntityContext(context.EffectiveLayerName, context.EffectiveLayerColor,
+                    context.InheritedColor, Matrix3d.Identity, context.BlockDepth, context.BlockStack);
+                if (entity is Curve curve) ProcessCurveToTemplate(curve, local, inner);
+                else ProcessSolidToTemplate(entity, local, inner);
+                if (inner.Triangles.Count == 0 && inner.Lines.Count == 0) return true;
+                mesh = TemplateMesh(SafeName(entity), inner);
+                _expanded.Add(key, mesh);
+            }
+            // A static definition can occur thousands of times in one batch.
+            // Only the source fields are shared. Path and resolved layer belong to the occurrence.
+            if (!_leafProperties.TryGetValue(entity.ObjectId, out var properties))
+                _leafProperties.Add(entity.ObjectId, properties = DwgPropertyCollector.Collect(entity, tr));
+            var extras = new Dictionary<string, object>(properties);
+            extras["entityType"] = entity.GetType().Name;
+            extras["instancePath"] = context.InstancePath;
+            GetOrCreateBucket(state.LayerName).InstanceNodes.Add(new GltfNode
+            {
+                Name = SafeName(entity), Mesh = mesh, Extras = extras,
+                Matrix = DwgUnitConverter.InstanceMatrix(context.Transform, _unitScale)
+            });
+            _entries++;
+            return true;
         }
 
         private void ProcessBlockContentsToTemplate(BlockTableRecord btr, Transaction tr, EntityContext context, MeshBuckets buckets)
@@ -485,7 +635,7 @@ namespace AutoCadGltfExporter.Export
                 state.Color,
                 context.Transform,
                 context.BlockDepth,
-                context.BlockStack);
+                context.BlockStack, context.InstancePath);
         }
 
         private EntityContext CreateBlockContext(BlockReference br, BlockTableRecord btr, EntityContext parentContext, ResolvedEntityState brState)
@@ -513,7 +663,7 @@ namespace AutoCadGltfExporter.Export
                 brState.Color,
                 parentContext.Transform * br.BlockTransform,
                 parentContext.BlockDepth + 1,
-                stack);
+                stack, parentContext.InstancePath + "/" + br.Handle.Value.ToString("X"));
         }
 
         private ResolvedEntityState ResolveEntityState(Entity entity, EntityContext context)
@@ -646,11 +796,13 @@ namespace AutoCadGltfExporter.Export
             }
 
             var analysis = new BlockAnalysis();
+            int visible = 0;
             foreach (ObjectId id in btr)
             {
                 var entity = tr.GetObject(id, OpenMode.ForRead) as Entity;
                 if (entity == null || !entity.Visible) continue;
 
+                visible++;
                 if (!(entity is BlockReference br))
                 {
                     var directDep = GetColorDependency(entity.Color, UsesParentLayer(entity.Layer));
@@ -679,13 +831,20 @@ namespace AutoCadGltfExporter.Export
                     }
                 }
 
-                if (analysis.DependsOnInsertionColor && analysis.DependsOnInsertionLayer)
+                if (visible >= 2 && analysis.DependsOnInsertionColor && analysis.DependsOnInsertionLayer)
                 {
                     break;
                 }
             }
 
             visiting.Remove(key);
+            if (_stream != null && _options.IncludeProperties && !_options.EnableDraco && visible >= 2 &&
+                (analysis.DependsOnInsertionColor || analysis.DependsOnInsertionLayer))
+            {
+                // Only a hint. Failure to enumerate references must not drop the block.
+                try { analysis.RepeatedModule = btr.GetBlockReferenceIds(true, false).Count >= 2; }
+                catch (Autodesk.AutoCAD.Runtime.Exception) { analysis.RepeatedModule = false; }
+            }
             _blockAnalysis[key] = analysis;
             return analysis;
         }
@@ -722,7 +881,12 @@ namespace AutoCadGltfExporter.Export
                 var bucket = kv.Value;
 
                 int? meshIndex = null;
-                if (bucket.Triangles.Count > 0 || bucket.Lines.Count > 0)
+                if (_stream?.Incremental == true)
+                {
+                    var parts = CollectParts(bucket.Triangles, bucket.Lines);
+                    if (parts.Count != 0) meshIndex = _stream.AddMesh(_builder, "layer_" + layerName, parts, null);
+                }
+                else if (bucket.Triangles.Count > 0 || bucket.Lines.Count > 0)
                 {
                     var mesh = new GltfMesh { Name = "layer_" + layerName };
                     EmitTriangleBuckets(mesh, bucket.Triangles);
@@ -744,6 +908,9 @@ namespace AutoCadGltfExporter.Export
                     foreach (var e in bucket.PerEntityExtras)
                     {
                         e.Extras["entityType"] = e.EntityType;
+                        // Draco reorders triangles. Never describe pre-compression ranges as decoded ranges.
+                        if (e.Primitive.Ordinal >= 0 && e.Count > 0)
+                            e.Extras["indexRange"] = new[] { e.Primitive.Ordinal, e.First, e.Count };
                         arr.Add(e.Extras);
                     }
                     extras["entities"] = arr;
@@ -805,6 +972,7 @@ namespace AutoCadGltfExporter.Export
                     prim.Attributes["POSITION"] = posAcc;
                     prim.Attributes["NORMAL"] = nrmAcc;
                 }
+                if (!_options.EnableDraco) pb.Ordinal = mesh.Primitives.Count;
                 mesh.Primitives.Add(prim);
             }
         }
@@ -815,6 +983,7 @@ namespace AutoCadGltfExporter.Export
             {
                 if (pb.Indices.Count == 0) continue;
                 var prim = _lines.AddLinePrimitive(pb.Positions, pb.Indices, pb.Material);
+                pb.Ordinal = mesh.Primitives.Count;
                 mesh.Primitives.Add(prim);
             }
         }
@@ -843,14 +1012,34 @@ namespace AutoCadGltfExporter.Export
             return nb;
         }
 
-        private void AddEntityExtras(LayerBucket bucket, Entity entity, Transaction tr)
+        private void AddEntityExtras(LayerBucket bucket, Entity entity, Transaction tr, EntityContext context,
+            MeshPrimitiveBucket primitive, int first)
         {
-            if (!_options.IncludeProperties) return;
-            bucket.PerEntityExtras.Add(new EntityExtras
+            // Exploding one hatch or annotation can produce thousands of adjacent
+            // line segments. Store one ownership interval per contiguous span.
+            var last = primitive.LastSpan;
+            if (_stream != null && last != null && last.Owner == entity.ObjectId &&
+                !last.Owner.IsNull && last.Path == context.InstancePath && last.First + last.Count == first)
             {
-                Extras = DwgPropertyCollector.Collect(entity, tr),
+                last.Count = primitive.Indices.Count - last.First;
+                return;
+            }
+            _entries++;
+            if (!_options.IncludeProperties) return;
+            var data = DwgPropertyCollector.Collect(entity, tr);
+            if (context.InstancePath.Length > 0) data["instancePath"] = context.InstancePath;
+            var span = new EntityExtras
+            {
+                Extras = data,
+                Primitive = primitive,
+                Owner = entity.ObjectId,
+                Path = context.InstancePath,
+                First = first,
+                Count = primitive.Indices.Count - first,
                 EntityType = entity.GetType().Name
-            });
+            };
+            primitive.LastSpan = span;
+            bucket.PerEntityExtras.Add(span);
         }
 
         // ---------- geometry ----------
@@ -1053,6 +1242,7 @@ namespace AutoCadGltfExporter.Export
             public readonly Matrix3d Transform;
             public readonly int BlockDepth;
             public readonly HashSet<string> BlockStack;
+            public readonly string InstancePath;
 
             public EntityContext(
                 string effectiveLayerName,
@@ -1060,7 +1250,7 @@ namespace AutoCadGltfExporter.Export
                 RgbColor inheritedColor,
                 Matrix3d transform,
                 int blockDepth,
-                HashSet<string> blockStack)
+                HashSet<string> blockStack, string instancePath = "")
             {
                 EffectiveLayerName = effectiveLayerName;
                 EffectiveLayerColor = effectiveLayerColor;
@@ -1068,11 +1258,13 @@ namespace AutoCadGltfExporter.Export
                 Transform = transform;
                 BlockDepth = blockDepth;
                 BlockStack = blockStack;
+                InstancePath = instancePath;
             }
         }
 
         private struct BlockAnalysis
         {
+            public bool RepeatedModule;
             public bool DependsOnInsertionColor;
             public bool DependsOnInsertionLayer;
 
@@ -1105,6 +1297,8 @@ namespace AutoCadGltfExporter.Export
 
         private class MeshPrimitiveBucket
         {
+            public EntityExtras LastSpan;
+            public int Ordinal = -1;
             public int Material;
             public readonly List<float> Positions = new List<float>();
             public readonly List<float> Normals = new List<float>();
@@ -1113,6 +1307,11 @@ namespace AutoCadGltfExporter.Export
 
         private class EntityExtras
         {
+            public ObjectId Owner;
+            public string Path;
+            public MeshPrimitiveBucket Primitive;
+            public int First;
+            public int Count;
             public Dictionary<string, object> Extras;
             public string EntityType;
         }

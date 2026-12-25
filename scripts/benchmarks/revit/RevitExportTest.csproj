@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <TargetFramework>net10.0-windows</TargetFramework>
+        <PlatformTarget>x64</PlatformTarget>
+        <UseWPF>true</UseWPF>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <Plugin>../../../output/Revit2027</Plugin>
+    </PropertyGroup>
+    <ItemGroup>
+        <Using Include="System.IO" />
+        <Reference Include="RevitGltfExporter.2027" HintPath="$(Plugin)/RevitGltfExporter.2027.dll" />
+        <Reference Include="GltfExporter.Shared" HintPath="$(Plugin)/GltfExporter.Shared.dll" />
+        <Reference Include="Newtonsoft.Json" HintPath="$(Plugin)/Newtonsoft.Json.dll" />
+        <None Include="$(Plugin)/draco_encoder.dll" Link="draco_encoder.dll" CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+</Project>

@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.Linq;
 using Autodesk.Revit.DB;
 
 namespace RevitGltfExporter.Adapters
@@ -16,10 +18,19 @@ namespace RevitGltfExporter.Adapters
         {
             var values = new Dictionary<string, object>();
             if (element == null) return values;
-            foreach (Parameter parameter in element.Parameters)
+            // ParameterSet order varies even between two exports in the same session.
+            // Several built-ins share a localized label. Prefer a non-null display
+            // string, then the stable parameter id, for both ordinary and cached GLB.
+            var ordered = element.Parameters.Cast<Parameter>()
+                .Select(p => new { Item = p, Name = p?.Definition?.Name })
+                .Where(x => !string.IsNullOrEmpty(x.Name))
+                .OrderBy(x => x.Name, StringComparer.Ordinal)
+                .ThenBy(x => x.Item.StorageType == StorageType.String ? 0 : 1)
+                .ThenBy(x => RevitApiVersion.ElementIdToString(x.Item.Id), StringComparer.Ordinal);
+            foreach (var entry in ordered)
             {
-                if (parameter?.Definition == null) continue;
-                var name = parameter.Definition.Name;
+                var parameter = entry.Item;
+                var name = entry.Name;
                 if (string.IsNullOrEmpty(name) || values.ContainsKey(name)) continue;
                 object value = null;
                 switch (parameter.StorageType)

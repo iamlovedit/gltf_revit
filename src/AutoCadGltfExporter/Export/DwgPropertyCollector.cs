@@ -10,7 +10,7 @@ namespace AutoCadGltfExporter.Export
     {
         public static Dictionary<string, object> Collect(Entity entity, Transaction tr, bool includeProperties = true)
         {
-            var dict = new Dictionary<string, object>();
+            var dict = new Dictionary<string, object>(includeProperties ? 10 : 2);
             if (entity == null) return dict;
 
             dict["handle"] = entity.Handle.Value.ToString("X");
@@ -22,7 +22,7 @@ namespace AutoCadGltfExporter.Export
             dict["color"] = entity.Color?.ColorNameForDisplay ?? entity.Color?.ToString();
             dict["colorIndex"] = (int)entity.ColorIndex;
 
-            var xdata = entity.XData;
+            using (var xdata = entity.XData)
             if (xdata != null)
             {
                 var xlist = new List<object>();

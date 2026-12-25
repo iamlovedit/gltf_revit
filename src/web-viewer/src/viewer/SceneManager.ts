@@ -2,12 +2,16 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { SectionBoxController } from "./SectionBoxController";
+import { StreamingEngine, type StreamStats } from "../engine/StreamingEngine";
 
 export type PickCallback = (obj: THREE.Object3D | null) => void;
 
 export interface RenderStats {
   fps: number;
   frameTimeMs: number;
+  p95Ms: number;
+  p99Ms: number;
+  submitMs: number;
   triangles: number;
   lines: number;
   drawCalls: number;
@@ -30,7 +34,7 @@ export type ViewportBg = "dark" | "slate" | "light";
 
 export type OrientationCallback = (q: [number, number, number, number]) => void;
 
-const FRAME_SAMPLE_WINDOW = 24;
+const FRAME_SAMPLE_WINDOW = 180;
 const STATS_EMIT_INTERVAL_MS = 250;
 const CLICK_DRAG_THRESHOLD_PX = 5;
 const CAMERA_TRANSITION_MS = 260;
@@ -131,6 +135,9 @@ function disposeMaterial(mat: THREE.Material) {
 export class SceneManager {
   readonly scene = new THREE.Scene();
   readonly modelRoot = new THREE.Group();
+  stream: StreamingEngine | null = null;
+  private readonly warmup = new THREE.Scene();
+  private readonly scratchTarget = new THREE.WebGLRenderTarget(1, 1);
   readonly renderer: THREE.WebGLRenderer;
   readonly sectionBox: SectionBoxController;
   camera: THREE.PerspectiveCamera | THREE.OrthographicCamera;
@@ -157,13 +164,20 @@ export class SceneManager {
   private lastStatsEmitAt = 0;
   private needsRender = true;
   private forceStatsEmit = false;
+  private readonly tracing = new URLSearchParams(window.location.search).get("trace") === "1";
   private highlighted: THREE.Object3D | null = null;
-  private originalMaterial: THREE.Material | THREE.Material[] | null = null;
+  private originals = new Map<THREE.Object3D,THREE.Material | THREE.Material[]>();
+  private offLayers = new Set<string>();
   private readonly highlightColor = new THREE.Color(0x38bdf8);
   private readonly hiddenSet = new Set<THREE.Object3D>();
   private wireframeEnabled = false;
   private pointerDownPos: { x: number; y: number } | null = null;
   private transition: CameraTransition | null = null;
+  private zoomRemaining = 0;
+  private zoomTime = 0;
+  private zoomPointer = new THREE.Vector2();
+  private zoomAnchor = new THREE.Vector3();
+  private readonly reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
   private lastOrientationKey = "";
 
   constructor(private readonly container: HTMLElement) {
@@ -201,11 +215,13 @@ export class SceneManager {
     const fill = new THREE.DirectionalLight(0xdbeafe, 0.3);
     fill.position.set(-25, 15, -20);
     this.scene.add(fill);
+    this.warmup.add(this.hemiLight.clone(), dir.clone(), fill.clone());
 
     this.sectionBox = new SectionBoxController();
     this.sectionBox.attach({
       scene: this.scene,
       getModelRoot: () => this.modelRoot,
+      getModelBounds: () => this.modelBounds(),
       renderer: this.renderer,
       getCamera: () => this.camera,
       domElement: this.renderer.domElement,
@@ -223,6 +239,7 @@ export class SceneManager {
       this.onPointerDown,
     );
     this.renderer.domElement.addEventListener("pointerup", this.onPointerUp);
+    this.renderer.domElement.addEventListener("wheel", this.onWheel, {capture:true, passive:false});
     this.renderer.domElement.addEventListener("mousedown", this.onMouseDown);
     this.renderer.domElement.addEventListener("auxclick", preventDefault);
     this.renderer.setAnimationLoop(this.tick);
@@ -263,15 +280,21 @@ export class SceneManager {
   }
 
   clearModel() {
+    this.zoomRemaining = 0;
+    this.stream?.dispose();
+    this.stream = null;
+    this.controls.zoomToCursor = false;
     this.transition = null;
     this.setHighlighted(null);
     this.pickCallback?.(null);
     this.hiddenSet.clear();
+    this.offLayers.clear();
     this.emitHidden();
     this.sectionBox.resetForNewModel();
     this.wireframeEnabled = false;
     this.renderTimeSamples.length = 0;
     this.frameDeltaSamples.length = 0;
+    this.lastRenderStartAt = 0;
 
     const disposedGeoms = new Set<THREE.BufferGeometry>();
     const disposedMats = new Set<THREE.Material>();
@@ -306,6 +329,50 @@ export class SceneManager {
     this.invalidate();
   }
 
+  private modelBounds() {
+    return this.stream?.bounds?.clone() ?? new THREE.Box3().setFromObject(this.modelRoot);
+  }
+
+  async openTiles(url: string, report: (stats: StreamStats) => void) {
+    const mode = this.tracing ? new URLSearchParams(window.location.search).get("draw") : null;
+    const engine = new StreamingEngine({
+      container: this.modelRoot,
+      invalidate: this.invalidate,
+      report,
+      hidden: count => this.hiddenChangeCallback?.(count),
+      orient: (box, animate) => this.frameBounds(box, animate),
+      select: data => {
+        const obj = data ? new THREE.Object3D() : null;
+        if (obj && data) obj.userData = data;
+        this.pickCallback?.(obj);
+      },
+      prepare: async group => {
+        this.sectionBox.applyToNewMeshes(group);
+        this.applyWireframe(group, this.wireframeEnabled);
+        await this.renderer.compileAsync(group, this.camera, this.warmup);
+      },
+      upload: group => {
+        // Pay the upload cost before REPLACE, not all at once on the first visible frame.
+        const previous = this.renderer.getRenderTarget();
+        this.warmup.add(group);
+        for (const obj of group.children) obj.frustumCulled = false;
+        try {
+          this.renderer.setRenderTarget(this.scratchTarget);
+          this.renderer.render(this.warmup, this.camera);
+        } finally {
+          this.renderer.setRenderTarget(previous);
+          this.warmup.remove(group);
+          for (const obj of group.children) obj.frustumCulled = true;
+        }
+      },
+    }, undefined, mode === "baseline" || mode === "batch" ? mode : "both");
+    this.stream = engine;
+    this.controls.zoomToCursor = true;
+    const meta = await engine.open(url);
+    this.updateLineRaycastThreshold();
+    return meta;
+  }
+
   // Adds the gltf into modelRoot while revealing drawables in batches with
   // compileAsync between slices so shader compilation doesn't stall the UI.
   async addGltfProgressively(gltf: GLTF, shouldAbort?: () => boolean) {
@@ -320,32 +387,24 @@ export class SceneManager {
     for (const m of drawables) m.visible = false;
     this.modelRoot.add(gltf.scene);
 
-    const BATCH = 150;
+    this.frameObject(this.modelRoot, false);
+    const BATCH = 1000;
     for (let i = 0; i < drawables.length; i += BATCH) {
-      if (this.disposed || shouldAbort?.()) {
-        if (!this.disposed) this.clearModel();
-        return;
-      }
+      if (this.disposed || shouldAbort?.()) return;
       const end = Math.min(i + BATCH, drawables.length);
+      // A temporary traversal list avoids repeated compilation of all earlier batches.
+      const slice = new THREE.Group();
+      slice.children = drawables.slice(i, end);
+      await this.renderer.compileAsync(slice, this.camera, this.warmup);
+      if (this.disposed || shouldAbort?.()) return;
       for (let j = i; j < end; j++) drawables[j].visible = prevVisibility[j];
-      await this.renderer.compileAsync(this.scene, this.camera, this.scene);
-      if (this.disposed || shouldAbort?.()) {
-        if (!this.disposed) this.clearModel();
-        return;
-      }
-      this.sectionBox.applyToNewMeshes(gltf.scene);
-      if (this.wireframeEnabled) this.applyWireframe(gltf.scene, true);
       this.invalidate();
       await new Promise<void>((r) => requestAnimationFrame(() => r()));
     }
 
-    if (this.disposed || shouldAbort?.()) {
-      if (!this.disposed) this.clearModel();
-      return;
-    }
+    if (this.disposed || shouldAbort?.()) return;
 
     this.updateLineRaycastThreshold();
-    this.frameObject(this.modelRoot, false);
     this.forceStatsEmit = true;
     this.invalidate();
   }
@@ -355,8 +414,11 @@ export class SceneManager {
   }
 
   focusSelected() {
+    if (this.stream?.features.selected) return this.frameBounds(this.stream.features.selected.box, true);
     if (!this.highlighted) return;
-    this.frameObject(this.highlighted, true);
+    const box = new THREE.Box3();
+    for (const part of this.originals.keys()) box.expandByObject(part);
+    this.frameBounds(box,true);
   }
 
   resetView() {
@@ -364,7 +426,7 @@ export class SceneManager {
       this.setCameraMode("perspective");
       this.cameraModeChangeCallback?.("perspective");
     }
-    if (this.modelRoot.children.length > 0) {
+    if (this.stream || this.modelRoot.children.length > 0) {
       this.frameObject(this.modelRoot, true);
     } else {
       this.startTransition(INITIAL_CAM_POS.clone(), INITIAL_TARGET.clone());
@@ -372,6 +434,7 @@ export class SceneManager {
   }
 
   clearSelection() {
+    if (this.stream) return this.stream.clearSelection();
     if (!this.highlighted) return;
     this.setHighlighted(null);
     this.pickCallback?.(null);
@@ -379,10 +442,11 @@ export class SceneManager {
 
   setWireframe(on: boolean) {
     this.wireframeEnabled = on;
-    this.applyWireframe(this.modelRoot, on);
-    if (this.originalMaterial) {
-      this.setMaterialWireframe(this.originalMaterial, on);
+    if (this.stream) {
+      for (const e of this.stream.cache.values()) if (e.scene) this.applyWireframe(e.scene.root, on);
     }
+    this.applyWireframe(this.modelRoot, on);
+    for (const original of this.originals.values()) this.setMaterialWireframe(original,on);
     this.invalidate();
   }
 
@@ -409,6 +473,7 @@ export class SceneManager {
   }
 
   getLayers(): { name: string; color?: [number, number, number] }[] {
+    if (this.stream) return this.stream.layers;
     const seen = new Map<string, [number, number, number] | undefined>();
     this.modelRoot.traverse((obj) => {
       const layer = obj.userData?.layer as string | undefined;
@@ -435,9 +500,15 @@ export class SceneManager {
   }
 
   setLayerVisibility(name: string, visible: boolean) {
+    if (this.stream) {
+      const { offLayers } = this.stream.features;
+      return this.stream.filterLayers(layer => layer === name ? visible : !offLayers.has(layer));
+    }
+    if (visible) this.offLayers.delete(name);
+    else this.offLayers.add(name);
     this.modelRoot.traverse((obj) => {
       const layer = obj.userData?.layer as string | undefined;
-      if (layer === name) obj.visible = visible;
+      if (layer === name) obj.visible = visible && !this.hiddenSet.has(obj);
     });
     if (
       !visible &&
@@ -450,8 +521,12 @@ export class SceneManager {
   }
 
   setAllLayersVisibility(visible: boolean) {
+    if (this.stream) return this.stream.filterLayers(() => visible);
+    this.offLayers.clear();
     this.modelRoot.traverse((obj) => {
-      if (obj.userData?.layer) obj.visible = visible;
+      if (!obj.userData?.layer) return;
+      if (!visible) this.offLayers.add(obj.userData.layer);
+      obj.visible = visible && !this.hiddenSet.has(obj);
     });
     if (!visible && this.highlighted) {
       this.clearSelection();
@@ -460,9 +535,12 @@ export class SceneManager {
   }
 
   isolateLayer(name: string) {
+    if (this.stream) return this.stream.filterLayers(layer => layer === name);
+    this.offLayers.clear();
     this.modelRoot.traverse((obj) => {
       const layer = obj.userData?.layer as string | undefined;
-      if (layer) obj.visible = layer === name;
+      if (layer && layer !== name) this.offLayers.add(layer);
+      if (layer) obj.visible = layer === name && !this.hiddenSet.has(obj);
     });
     if (
       this.highlighted &&
@@ -474,39 +552,40 @@ export class SceneManager {
   }
 
   hideSelected() {
+    if (this.stream) return this.stream.hideSelected();
     if (!this.highlighted) return;
-    const target = this.highlighted;
+    for (const part of this.originals.keys()) {
+      part.visible = false;
+      this.hiddenSet.add(part);
+    }
     this.setHighlighted(null);
     this.pickCallback?.(null);
-    target.visible = false;
-    this.hiddenSet.add(target);
     this.emitHidden();
     this.invalidate();
   }
 
   isolateSelected() {
+    if (this.stream) return this.stream.isolateSelected();
     if (!this.highlighted) return;
-    const keep = this.highlighted;
     this.modelRoot.traverse((obj) => {
-      if (!isDrawable(obj) || obj === keep) return;
-      if (obj.visible) {
-        obj.visible = false;
-        this.hiddenSet.add(obj);
-      }
+      if (!isDrawable(obj) || this.originals.has(obj)) return;
+      obj.visible = false;
+      this.hiddenSet.add(obj);
     });
     this.emitHidden();
     this.invalidate();
   }
 
   showAll() {
-    for (const m of this.hiddenSet) m.visible = true;
+    if (this.stream) return this.stream.showAll();
+    for (const m of this.hiddenSet) m.visible = !this.offLayers.has(m.userData.layer);
     this.hiddenSet.clear();
     this.emitHidden();
     this.invalidate();
   }
 
   setStandardView(view: StandardView) {
-    const box = new THREE.Box3().setFromObject(this.modelRoot);
+    const box = this.modelBounds();
     if (!isFinite(box.min.x) || box.isEmpty()) return;
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
@@ -528,6 +607,7 @@ export class SceneManager {
 
   setCameraMode(mode: CameraMode) {
     if (mode === this.cameraMode) return;
+    this.zoomRemaining = 0;
     this.transition = null;
     const w = Math.max(this.container.clientWidth, 1);
     const h = Math.max(this.container.clientHeight, 1);
@@ -543,7 +623,7 @@ export class SceneManager {
         Math.tan(THREE.MathUtils.degToRad(this.perspCamera.fov) / 2) *
         Math.max(dist, 1e-3);
       const halfW = halfH * aspect;
-      const box = new THREE.Box3().setFromObject(this.modelRoot);
+      const box = this.modelBounds();
       const maxDim = box.isEmpty()
         ? 200
         : Math.max(box.getSize(new THREE.Vector3()).length(), 10);
@@ -597,7 +677,11 @@ export class SceneManager {
   }
 
   enableSectionBox(): boolean {
-    return this.sectionBox.enable();
+    const on = this.sectionBox.enable();
+    if (on && this.stream) {
+      for (const e of this.stream.cache.values()) if (e.scene) this.sectionBox.applyToNewMeshes(e.scene.root);
+    }
+    return on;
   }
 
   disableSectionBox() {
@@ -616,6 +700,7 @@ export class SceneManager {
     camera: THREE.PerspectiveCamera | THREE.OrthographicCamera,
   ): OrbitControls {
     const controls = new OrbitControls(camera, this.renderer.domElement);
+    controls.zoomToCursor = !!this.stream;
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
     controls.mouseButtons = {
@@ -630,7 +715,75 @@ export class SceneManager {
 
   private onControlsStart = () => {
     this.transition = null;
+    this.zoomRemaining = 0;
   };
+
+  // OrbitControls damps rotation, but applies wheel zoom in one step. Accumulate
+  // log scale so a trackpad and a detented wheel can follow the same time curve.
+  private onWheel = (event: WheelEvent) => {
+    if (!this.stream || !this.controls.enabled || !this.controls.enableZoom ||
+        this.reducedMotion.matches || event.buttons || !event.deltaY) return;
+    event.stopImmediatePropagation();
+    event.preventDefault();
+    this.transition = null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.zoomPointer.set(2*(event.clientX-rect.left)/rect.width-1,1-2*(event.clientY-rect.top)/rect.height);
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? rect.height : 1;
+    const delta = event.deltaY*unit*(event.ctrlKey ? .006 : .0009);
+    if (!this.zoomRemaining) {
+      // Lock depth once per gesture. A new tile arriving under the pointer must
+      // not change the pivot, especially on a facade in front of the model centre.
+      this.camera.updateMatrixWorld();
+      this.zoomAnchor.copy(this.controls.target);
+      if (this.camera instanceof THREE.PerspectiveCamera) {
+        this.setStreamRay(this.zoomPointer,rect.height);
+        const hit = this.stream.hitTest(this.raycaster);
+        if (hit) this.zoomAnchor.copy(hit.closest.point);
+      }
+      this.zoomTime = performance.now()-8;
+    }
+    if (delta*this.zoomRemaining < 0) this.zoomRemaining = 0;
+    this.zoomRemaining = THREE.MathUtils.clamp(this.zoomRemaining+delta,-1.6,1.6);
+    this.invalidate();
+  };
+
+  private setStreamRay(pointer: THREE.Vector2, height: number) {
+    this.raycaster.setFromCamera(pointer, this.camera);
+    // Keep the line tolerance near four CSS pixels at the focus depth.
+    const depth = this.camera instanceof THREE.OrthographicCamera
+      ? 1 : this.camera.position.distanceTo(this.controls.target);
+    this.raycaster.params.Line.threshold = 8 * depth /
+      (Math.max(1,height) * this.camera.projectionMatrix.elements[5]);
+  }
+
+  private stepZoom(now: number) {
+    if (!this.zoomRemaining) return;
+    const dt = THREE.MathUtils.clamp(now-this.zoomTime,1,40);
+    this.zoomTime = now;
+    const step = Math.abs(this.zoomRemaining)<.0005 ? this.zoomRemaining :
+      THREE.MathUtils.clamp(this.zoomRemaining*(1-Math.exp(-dt/56)),-.14,.14);
+    this.zoomRemaining -= step;
+    const camera = this.camera;
+    const target = this.controls.target;
+    camera.updateMatrixWorld();
+    const depth = this.zoomAnchor.clone().project(camera).z;
+    const anchor = new THREE.Vector3(this.zoomPointer.x,this.zoomPointer.y,depth).unproject(camera);
+    if (camera instanceof THREE.PerspectiveCamera) {
+      const distance = camera.position.distanceTo(target);
+      if (distance <= 0) return;
+      const factor = Math.max(.01,distance*Math.exp(step))/distance;
+      camera.position.sub(anchor).multiplyScalar(factor).add(anchor);
+      target.sub(anchor).multiplyScalar(factor).add(anchor);
+    } else {
+      const zoom = THREE.MathUtils.clamp(camera.zoom*Math.exp(-step),.0001,1e7);
+      const shift = anchor.sub(target).multiplyScalar(1-camera.zoom/zoom);
+      camera.position.add(shift);
+      target.add(shift);
+      camera.zoom = zoom;
+      camera.updateProjectionMatrix();
+    }
+    this.needsRender = true;
+  }
 
   private onControlsChange = () => {
     this.sectionBox.updateHandleScales();
@@ -652,7 +805,7 @@ export class SceneManager {
   }
 
   private updateLineRaycastThreshold() {
-    const box = new THREE.Box3().setFromObject(this.modelRoot);
+    const box = this.modelBounds();
     if (!isFinite(box.min.x) || box.isEmpty()) return;
     const diag = box.getSize(new THREE.Vector3()).length();
     const threshold = Math.min(Math.max(diag * 0.003, 0.015), 0.35);
@@ -664,12 +817,18 @@ export class SceneManager {
 
   private frameObject(root: THREE.Object3D, animate: boolean) {
     root.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(root);
+    this.frameBounds(root === this.modelRoot ? this.modelBounds() : new THREE.Box3().setFromObject(root), animate);
+  }
+
+  private frameBounds(box: THREE.Box3, animate: boolean) {
     if (!isFinite(box.min.x) || box.isEmpty()) return;
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z, 0.1);
-    const dist = maxDim * 1.65;
+    const aspect = Math.max(this.container.clientWidth,1) / Math.max(this.container.clientHeight,1);
+    const halfH = Math.max(.05,size.length() * .54 / Math.min(1,aspect));
+    const fov = THREE.MathUtils.degToRad(this.perspCamera.fov) / 2;
+    const dist = Math.max(maxDim * 1.65,halfH / Math.sin(fov));
     const dir = new THREE.Vector3(1, 0.8, 1).normalize();
     const toPos = center.clone().addScaledVector(dir, dist);
 
@@ -688,7 +847,7 @@ export class SceneManager {
         this.invalidate();
       }
     } else {
-      const toHalfH = maxDim * 0.72;
+      const toHalfH = Math.max(maxDim * .72,halfH);
       if (animate) {
         this.startTransition(toPos, center, toHalfH);
       } else {
@@ -720,6 +879,7 @@ export class SceneManager {
     toTarget: THREE.Vector3,
     toOrthoHalfH?: number,
   ) {
+    this.zoomRemaining = 0;
     const fromOrthoHalfH =
       this.camera instanceof THREE.OrthographicCamera
         ? ((this.camera.top - this.camera.bottom) * 0.5) /
@@ -767,15 +927,30 @@ export class SceneManager {
   private tick = () => {
     if (this.disposed) return;
     const now = performance.now();
+    this.stepZoom(now);
     this.stepTransition(now);
     this.controls.update();
-    if (!this.needsRender) return;
+    if (!this.needsRender) {
+      this.lastRenderStartAt = 0;
+      return;
+    }
+    this.needsRender = false;
+    if (this.stream) {
+      if (this.camera instanceof THREE.PerspectiveCamera && this.stream.bounds) {
+        const distance = this.camera.position.distanceTo(this.controls.target);
+        this.camera.near = Math.max(.002, distance * .0005);
+        this.camera.far = Math.max(1000, this.stream.bounds.getSize(new THREE.Vector3()).length() +
+          this.stream.bounds.distanceToPoint(this.camera.position) + distance);
+        this.camera.updateProjectionMatrix();
+      }
+      this.stream.update(this.camera, this.renderer.domElement.height, this.sectionBox.getBounds(), !!this.transition);
+    }
 
     if (this.lastRenderStartAt > 0) {
       const delta = now - this.lastRenderStartAt;
       // Only record frame-to-frame deltas during active continuous rendering
       // (avoid polluting FPS when idle under on-demand rendering).
-      if (delta > 1 && delta < 250) {
+      if (delta > 0) {
         this.frameDeltaSamples.push(delta);
         if (this.frameDeltaSamples.length > FRAME_SAMPLE_WINDOW) {
           this.frameDeltaSamples.shift();
@@ -788,7 +963,15 @@ export class SceneManager {
     const t0 = performance.now();
     this.renderer.render(this.scene, this.camera);
     const renderMs = performance.now() - t0;
-    this.needsRender = false;
+    this.stream?.rendered();
+    if (this.tracing) {
+      const { calls, triangles, lines } = this.renderer.info.render;
+      window.dispatchEvent(new CustomEvent("viewer-frame", { detail: {
+        ...this.stream?.trace(), time:now, renderMs, frameCpuMs:performance.now()-now, calls, triangles, lines,
+        camera:this.camera.position.toArray(), target:this.controls.target.toArray(),
+        zoom:this.camera.zoom, projection:this.cameraMode, zooming:!!this.zoomRemaining,
+      }}));
+    }
 
     this.renderTimeSamples.push(renderMs);
     if (this.renderTimeSamples.length > FRAME_SAMPLE_WINDOW) {
@@ -797,7 +980,8 @@ export class SceneManager {
 
     if (
       this.statsCallback &&
-      (this.forceStatsEmit || now - this.lastStatsEmitAt > STATS_EMIT_INTERVAL_MS)
+      (this.forceStatsEmit || now - this.lastStatsEmitAt > STATS_EMIT_INTERVAL_MS ||
+        (!this.needsRender && !this.transition && this.stream && this.lastStreamDrawCalls !== this.renderer.info.render.calls))
     ) {
       this.forceStatsEmit = false;
       const avgRender =
@@ -808,22 +992,26 @@ export class SceneManager {
           ? this.frameDeltaSamples.reduce((a, b) => a + b, 0) /
             this.frameDeltaSamples.length
           : Math.max(avgRender, 16.67);
-      const effectiveFrameMs = Math.max(avgInterval, avgRender);
-      const fps = Math.min(
-        144,
-        effectiveFrameMs > 0 ? 1000 / effectiveFrameMs : 60,
-      );
+      const sorted = [...this.frameDeltaSamples].sort((a,b) => a-b);
+      const percentile = (p: number) => sorted[Math.ceil(sorted.length*p)-1] ?? 0;
+      const fps = sorted.length ? 1000 / avgInterval : 0;
 
       this.statsCallback({
         fps,
-        frameTimeMs: avgRender,
+        frameTimeMs: sorted.length ? avgInterval : 0,
+        p95Ms: percentile(.95),
+        p99Ms: percentile(.99),
+        submitMs: avgRender,
         triangles: this.renderer.info.render.triangles,
         lines: this.renderer.info.render.lines,
         drawCalls: this.renderer.info.render.calls,
       });
       this.lastStatsEmitAt = now;
+      this.lastStreamDrawCalls = this.renderer.info.render.calls;
     }
   };
+
+  private lastStreamDrawCalls = -1;
 
   private resize = () => {
     const { clientWidth: w, clientHeight: h } = this.container;
@@ -864,12 +1052,19 @@ export class SceneManager {
     const rect = this.renderer.domElement.getBoundingClientRect();
     this.pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
     this.pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+    if (this.stream) {
+      this.setStreamRay(this.pointer,rect.height);
+      this.stream.pick(this.raycaster);
+      return;
+    }
     this.raycaster.setFromCamera(this.pointer, this.camera);
+    const clip = this.sectionBox.getBounds();
     const hits = this.raycaster.intersectObjects(this.modelRoot.children, true);
     const obj =
       hits.find(
         (h) =>
           isDrawable(h.object) &&
+          (!clip || clip.containsPoint(h.point)) &&
           isEffectivelyVisible(h.object, this.modelRoot),
       )?.object ?? null;
 
@@ -892,24 +1087,30 @@ export class SceneManager {
 
   private setHighlighted(obj: THREE.Object3D | null) {
     if (this.highlighted === obj) return;
-    if (this.highlighted && this.originalMaterial) {
-      const target = this.highlighted as THREE.Mesh & THREE.LineSegments;
+    for (const [part,original] of this.originals) {
+      const target = part as THREE.Mesh & THREE.LineSegments;
       const current = target.material as THREE.Material | THREE.Material[];
       if (Array.isArray(current)) current.forEach((m) => m.dispose());
       else current?.dispose();
-      target.material = this.originalMaterial;
+      target.material = original;
     }
     this.highlighted = null;
-    this.originalMaterial = null;
+    this.originals.clear();
 
     if (obj && isDrawable(obj)) {
-      const target = obj as THREE.Mesh & THREE.LineSegments;
-      this.originalMaterial = target.material as
-        | THREE.Material
-        | THREE.Material[];
-      target.material = Array.isArray(this.originalMaterial)
-        ? this.originalMaterial.map((m) => this.tintClone(m))
-        : this.tintClone(this.originalMaterial);
+      // GLTFLoader gives each primitive its own child under a multi-material node.
+      const parent = obj.parent;
+      const owned = (o: THREE.Object3D) => o.userData.elementId != null || o.userData.handle != null ||
+        o.userData.featureKey != null || o.userData.entities != null;
+      const parts = !owned(obj) && parent && owned(parent)
+        ? parent.children.filter(c => isDrawable(c) && !owned(c)) : [obj];
+      for (const part of parts) {
+        const target = part as THREE.Mesh;
+        const original = target.material;
+        this.originals.set(part,original);
+        target.material = Array.isArray(original)
+          ? original.map(m=>this.tintClone(m)) : this.tintClone(original);
+      }
       this.highlighted = obj;
     }
     this.invalidate();
@@ -951,9 +1152,11 @@ export class SceneManager {
       this.onPointerDown,
     );
     this.renderer.domElement.removeEventListener("pointerup", this.onPointerUp);
+    this.renderer.domElement.removeEventListener("wheel", this.onWheel, true);
     this.renderer.domElement.removeEventListener("mousedown", this.onMouseDown);
     this.renderer.domElement.removeEventListener("auxclick", preventDefault);
     this.resizeObserver?.disconnect();
+    this.scratchTarget.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }

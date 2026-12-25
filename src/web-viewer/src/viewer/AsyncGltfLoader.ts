@@ -2,18 +2,18 @@ import * as THREE from "three";
 import { GLTFLoader, GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { DRACOLoader } from "three/examples/jsm/loaders/DRACOLoader.js";
 
-let cachedLoader: GLTFLoader | null = null;
-
-function getLoader(): GLTFLoader {
-  if (cachedLoader) return cachedLoader;
+async function parseGlb(buffer: ArrayBuffer) {
   const draco = new DRACOLoader();
   draco.setDecoderPath("/draco/");
   draco.setDecoderConfig({ type: "wasm" });
   draco.setWorkerLimit(
     Math.max(1, Math.min(4, navigator.hardwareConcurrency ?? 2)),
   );
-  cachedLoader = new GLTFLoader().setDRACOLoader(draco);
-  return cachedLoader;
+  try {
+    return await new GLTFLoader().setDRACOLoader(draco).parseAsync(buffer, "");
+  } finally {
+    draco.dispose();
+  }
 }
 
 export type LoadStage = "idle" | "fetching" | "parsing" | "building";
@@ -132,7 +132,7 @@ export async function loadGlb(
   opts.onStage?.("parsing");
   opts.onProgress?.(0.95);
 
-  const gltf = await getLoader().parseAsync(buffer.buffer, "");
+  const gltf = await parseGlb(buffer.buffer);
   if (opts.signal?.aborted) throw createAbortError();
 
   // Only report 100% once GLTFLoader.parseAsync has succeeded.

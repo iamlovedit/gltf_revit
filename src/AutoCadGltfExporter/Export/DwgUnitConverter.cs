@@ -54,15 +54,20 @@ namespace AutoCadGltfExporter.Export
         // unit scale factor.
         public static float[] ToGltfMatrix(Matrix3d m, double scale)
         {
+            return System.Array.ConvertAll(InstanceMatrix(m, scale), v => (float)v);
+        }
+
+        public static double[] InstanceMatrix(Matrix3d m, double scale)
+        {
             // Template vertices are already in meters and Y-up. For S(x,y,z) =
             // (x,z,-y), the instance basis is S * M * S^-1. Only translation
             // needs the drawing-unit scale. Each row below is one glTF column.
-            return new float[]
+            return new double[]
             {
-                (float)m[0, 0],  (float)m[2, 0], (float)-m[1, 0], 0f,
-                (float)m[0, 2],  (float)m[2, 2], (float)-m[1, 2], 0f,
-                (float)-m[0, 1], (float)-m[2, 1], (float)m[1, 1], 0f,
-                (float)(m[0, 3] * scale), (float)(m[2, 3] * scale), (float)(-m[1, 3] * scale), 1f
+                m[0, 0],  m[2, 0], -m[1, 0], 0f,
+                m[0, 2],  m[2, 2], -m[1, 2], 0f,
+                -m[0, 1], -m[2, 1], m[1, 1], 0f,
+                (m[0, 3] * scale), (m[2, 3] * scale), (-m[1, 3] * scale), 1f
             };
         }
     }

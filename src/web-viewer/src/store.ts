@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import type { StreamStats } from "./engine/StreamingEngine";
 import type {
   CameraMode,
   RenderStats,
@@ -11,7 +12,8 @@ export type { CameraMode, LoadStage, ModelMeta, RenderStats, ViewportBg };
 export type SidebarTab = "properties" | "layers";
 
 export interface ElementProps {
-  elementId?: string | number;
+  placement?: string;
+  elementId?: string;
   handle?: string;
   category?: string;
   family?: string;
@@ -38,6 +40,7 @@ interface ViewerState {
   error: string | null;
   selected: ElementProps | null;
   stats: RenderStats | null;
+  streaming: StreamStats | null;
   sectionBoxEnabled: boolean;
   sectionBoxFrameVisible: boolean;
   wireframeEnabled: boolean;
@@ -60,6 +63,9 @@ interface ViewerState {
   setError: (err: string | null) => void;
   setSelected: (p: ElementProps | null) => void;
   setStats: (s: RenderStats) => void;
+  setStreaming: (s: StreamStats | null) => void;
+  beginLoad: () => void;
+  finishLoad: (error?: string) => void;
   setSectionBoxEnabled: (b: boolean) => void;
   setSectionBoxFrameVisible: (b: boolean) => void;
   setWireframeEnabled: (b: boolean) => void;
@@ -77,7 +83,7 @@ interface ViewerState {
   resetModelState: () => void;
 }
 
-export const useViewerStore = create<ViewerState>((set) => ({
+export const useViewerStore = create<ViewerState>((set, get) => ({
   hasModel: false,
   fileName: null,
   fileSize: null,
@@ -88,6 +94,7 @@ export const useViewerStore = create<ViewerState>((set) => ({
   error: null,
   selected: null,
   stats: null,
+  streaming: null,
   sectionBoxEnabled: false,
   sectionBoxFrameVisible: true,
   wireframeEnabled: false,
@@ -114,6 +121,12 @@ export const useViewerStore = create<ViewerState>((set) => ({
       ...(selected ? { sidebarOpen: true, sidebarTab: "properties" as const } : {}),
     }),
   setStats: (stats) => set({ stats }),
+  setStreaming: (streaming) => set({ streaming }),
+  beginLoad: () => {
+    get().resetModelState();
+    set({ loading: true, progress: 0, loadStage: "fetching" });
+  },
+  finishLoad: (error) => set({ loading: false, loadStage: "idle", error: error ?? null }),
   setSectionBoxEnabled: (sectionBoxEnabled) => set({ sectionBoxEnabled }),
   setSectionBoxFrameVisible: (sectionBoxFrameVisible) =>
     set({ sectionBoxFrameVisible }),
@@ -155,6 +168,8 @@ export const useViewerStore = create<ViewerState>((set) => ({
     set({
       hasModel: false,
       modelMeta: null,
+      streaming: null,
+      stats: null,
       selected: null,
       sectionBoxEnabled: false,
       sectionBoxFrameVisible: true,

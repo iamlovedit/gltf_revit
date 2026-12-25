@@ -6,8 +6,8 @@ export function PerformanceOverlay() {
   const perfExpanded = useViewerStore((s) => s.perfExpanded);
   const setPerfExpanded = useViewerStore((s) => s.setPerfExpanded);
 
-  const fps = stats ? Math.round(stats.fps) : null;
-  const frameTime = stats ? stats.frameTimeMs.toFixed(1) : null;
+  const fps = stats?.fps ? Math.round(stats.fps) : null;
+  const frameTime = stats?.frameTimeMs ? stats.frameTimeMs.toFixed(1) : "—";
   const triangles = stats ? stats.triangles.toLocaleString() : null;
   const lines = stats && stats.lines > 0 ? stats.lines.toLocaleString() : null;
   const drawCalls = stats ? stats.drawCalls.toLocaleString() : null;
@@ -25,7 +25,7 @@ export function PerformanceOverlay() {
     <button
       type="button"
       className="glass-panel perf-overlay"
-      title={perfExpanded ? "点击折叠性能指标" : "点击展开完整性能指标"}
+      title={stats ? `帧间隔 P95 ${stats.p95Ms.toFixed(1)} ms · P99 ${stats.p99Ms.toFixed(1)} ms · CPU 提交 ${stats.submitMs.toFixed(1)} ms` : "性能指标"}
       onClick={() => setPerfExpanded(!perfExpanded)}
     >
       <IconActivity size={13} style={{ color: fpsColor }} />

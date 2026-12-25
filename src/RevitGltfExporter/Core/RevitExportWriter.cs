@@ -18,6 +18,21 @@ namespace RevitGltfExporter.Core
             if (options == null) throw new ArgumentNullException(nameof(options));
             if (string.IsNullOrWhiteSpace(outputPath)) throw new ArgumentException("Output path is required.", nameof(outputPath));
 
+            var builder = CreateBuilder(sourceVersion);
+            foreach (var m in materials) builder.AddMaterial(ToMaterial(m ?? new RevitMaterialData()));
+            foreach (var element in elements)
+            {
+                if (element == null) continue;
+                var parts = Parts(element, i => i >= 0 && i < materials.Count ? i : -1);
+                if (parts.Count == 0) continue;
+                int mesh = Emit(builder, element.Name, parts, options);
+                AddNode(builder, mesh, element, options);
+            }
+            builder.WriteGlbAtomically(outputPath);
+        }
+
+        internal static GltfBuilder CreateBuilder(string sourceVersion)
+        {
             var builder = new GltfBuilder();
             builder.Root.Extras = new Dictionary<string, object>
             {
@@ -26,68 +41,80 @@ namespace RevitGltfExporter.Core
                 { "unit", "meter" },
                 { "sourceVersion", sourceVersion ?? string.Empty }
             };
+            return builder;
+        }
 
-            var materialIndices = new int[materials.Count];
-            for (var i = 0; i < materials.Count; i++)
+        internal static GltfMaterial ToMaterial(RevitMaterialData material)
+        {
+            var gltf = new GltfMaterial
             {
-                var material = materials[i] ?? new RevitMaterialData();
-                var gltf = new GltfMaterial
-                {
-                    Name = material.Name,
-                    AlphaMode = material.Alpha < 0.999f ? "BLEND" : null
-                };
-                gltf.PbrMetallicRoughness.BaseColorFactor = new[] { material.Red, material.Green, material.Blue, material.Alpha };
-                gltf.PbrMetallicRoughness.MetallicFactor = Clamp01(material.Metallic);
-                gltf.PbrMetallicRoughness.RoughnessFactor = Clamp01(material.Roughness);
-                materialIndices[i] = builder.AddMaterial(gltf);
+                Name = material.Name,
+                AlphaMode = material.Alpha < 0.999f ? "BLEND" : null
+            };
+            gltf.PbrMetallicRoughness.BaseColorFactor = new[] { material.Red, material.Green, material.Blue, material.Alpha };
+            gltf.PbrMetallicRoughness.MetallicFactor = Clamp01(material.Metallic);
+            gltf.PbrMetallicRoughness.RoughnessFactor = Clamp01(material.Roughness);
+            return gltf;
+        }
+
+        internal static List<MeshPart> Parts(RevitElementData element, Func<int, int> resolve)
+        {
+            var parts = new List<MeshPart>(element.Primitives.Count);
+            foreach (var p in element.Primitives)
+            {
+                if (p == null || p.Indices.Count == 0 || p.Positions.Count == 0) continue;
+                if (p.Normals.Count != p.Positions.Count || p.Indices.Count % 3 != 0 ||
+                    p.Positions.Count % 3 != 0 || (p.Uvs.Count != 0 && p.Uvs.Count != p.Positions.Count / 3 * 2))
+                    throw new InvalidOperationException("Incomplete vertex data for element " + element.ElementId);
+                parts.Add(new MeshPart(GltfPrimitiveMode.Triangles, resolve(p.MaterialIndex),
+                    p.Positions, p.Normals, p.Uvs, p.Indices));
             }
+            return parts;
+        }
 
-            foreach (var element in elements)
+        internal static int Emit(GltfBuilder builder, string name, List<MeshPart> parts, ExportOptions options)
+        {
+            var mesh = new GltfMesh { Name = name };
+            foreach (var primitive in parts)
             {
-                if (element == null || element.Primitives.Count == 0) continue;
-                var mesh = new GltfMesh { Name = element.Name };
-                foreach (var primitive in element.Primitives)
+                var minMax = ComputeMinMax(primitive.Positions);
+                int? material = primitive.Material < 0 ? (int?)null : primitive.Material;
+                GltfPrimitive gltfPrimitive;
+                if (options.EnableDraco)
                 {
-                    if (primitive == null || primitive.Indices.Count == 0 || primitive.Positions.Count == 0) continue;
-                    var minMax = ComputeMinMax(primitive.Positions);
-                    var material = primitive.MaterialIndex >= 0 && primitive.MaterialIndex < materialIndices.Length
-                        ? (int?)materialIndices[primitive.MaterialIndex]
-                        : null;
-                    GltfPrimitive gltfPrimitive;
-                    if (options.EnableDraco)
-                    {
-                        gltfPrimitive = builder.AddDracoPrimitive(
-                            primitive.Positions.ToArray(), minMax.min, minMax.max,
-                            primitive.Normals.Count > 0 ? primitive.Normals.ToArray() : null,
-                            primitive.Uvs.Count > 0 ? primitive.Uvs.ToArray() : null,
-                            primitive.Indices.ToArray(), material, options.DracoCompressionLevel);
-                    }
-                    else
-                    {
-                        var pos = builder.AddFloat3Accessor(primitive.Positions, minMax.min, minMax.max, GltfTarget.ArrayBuffer);
-                        var normal = builder.AddFloat3Accessor(primitive.Normals, null, null, GltfTarget.ArrayBuffer);
-                        var index = builder.AddIndexAccessor(primitive.Indices);
-                        gltfPrimitive = new GltfPrimitive { Material = material, Indices = index };
-                        gltfPrimitive.Attributes["POSITION"] = pos;
-                        gltfPrimitive.Attributes["NORMAL"] = normal;
-                        if (primitive.Uvs.Count > 0)
-                        {
-                            gltfPrimitive.Attributes["TEXCOORD_0"] = builder.AddFloat2Accessor(primitive.Uvs, GltfTarget.ArrayBuffer);
-                        }
-                    }
-                    mesh.Primitives.Add(gltfPrimitive);
+                    gltfPrimitive = builder.AddDracoPrimitive(
+                        primitive.Positions.ToArray(), minMax.min, minMax.max,
+                        primitive.Normals.Count > 0 ? primitive.Normals.ToArray() : null,
+                        primitive.Uvs.Count > 0 ? primitive.Uvs.ToArray() : null,
+                        primitive.Indices.ToArray(), material, options.DracoCompressionLevel);
                 }
-                if (mesh.Primitives.Count == 0) continue;
-                var meshIndex = builder.AddMesh(mesh);
-                var extras = new Dictionary<string, object> { { "elementId", element.ElementId } };
-                if (!string.IsNullOrEmpty(element.Category)) extras["category"] = element.Category;
-                if (!string.IsNullOrEmpty(element.Family)) extras["family"] = element.Family;
-                if (!string.IsNullOrEmpty(element.Type)) extras["type"] = element.Type;
-                if (options.IncludeProperties && element.Parameters != null) extras["parameters"] = element.Parameters;
-                builder.AddNode(new GltfNode { Name = element.Name, Mesh = meshIndex, Extras = extras });
+                else
+                {
+                    var pos = builder.AddFloat3Accessor(primitive.Positions, minMax.min, minMax.max, GltfTarget.ArrayBuffer);
+                    var normal = builder.AddFloat3Accessor(primitive.Normals, null, null, GltfTarget.ArrayBuffer);
+                    var index = builder.AddIndexAccessor(primitive.Indices);
+                    gltfPrimitive = new GltfPrimitive { Material = material, Indices = index };
+                    gltfPrimitive.Attributes["POSITION"] = pos;
+                    gltfPrimitive.Attributes["NORMAL"] = normal;
+                    if (primitive.Uvs.Count > 0)
+                    {
+                        gltfPrimitive.Attributes["TEXCOORD_0"] = builder.AddFloat2Accessor(primitive.Uvs, GltfTarget.ArrayBuffer);
+                    }
+                }
+                mesh.Primitives.Add(gltfPrimitive);
             }
+            return builder.AddMesh(mesh);
+        }
 
-            builder.WriteGlbAtomically(outputPath);
+        internal static void AddNode(GltfBuilder builder, int meshIndex, RevitElementData element, ExportOptions options)
+        {
+            var extras = new Dictionary<string, object> { { "elementId", element.ElementId } };
+            if (!string.IsNullOrEmpty(element.InstancePath)) extras["instancePath"] = element.InstancePath;
+            if (!string.IsNullOrEmpty(element.Category)) extras["category"] = element.Category;
+            if (!string.IsNullOrEmpty(element.Family)) extras["family"] = element.Family;
+            if (!string.IsNullOrEmpty(element.Type)) extras["type"] = element.Type;
+            if (options.IncludeProperties && element.Parameters != null) extras["parameters"] = element.Parameters;
+            builder.AddNode(new GltfNode { Name = element.Name, Mesh = meshIndex, Matrix = element.Matrix, Extras = extras });
         }
 
         private static float Clamp01(float value)

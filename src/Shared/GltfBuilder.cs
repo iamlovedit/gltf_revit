@@ -76,19 +76,32 @@ namespace GltfExporter.Shared
             return _root.Accessors.Count - 1;
         }
 
-        internal int WriteBufferView(byte[] data, int target, int alignment)
+        internal int AddPackedAccessor(byte[] data, int offset, int length, int components,
+            float[] min = null, float[] max = null)
+        {
+            bool index = components == 1;
+            var view = WriteBufferView(data, index ? GltfTarget.ElementArrayBuffer : GltfTarget.ArrayBuffer,
+                components * 4, offset, length);
+            var slot = AddShadowAccessor(length / (components * 4),
+                index ? GltfComponentType.UnsignedInt : GltfComponentType.Float,
+                index ? "SCALAR" : components == 2 ? "VEC2" : "VEC3", min, max);
+            _root.Accessors[slot].BufferView = view;
+            return slot;
+        }
+
+        internal int WriteBufferView(byte[] data, int target, int alignment, int start = 0, int? length = null)
         {
             // glTF requires bufferView offsets to honor component alignment.
             var pad = (alignment - (_binary.Length % alignment)) % alignment;
             for (int i = 0; i < pad; i++) _binary.WriteByte(0);
 
             var offset = (int)_binary.Length;
-            _binary.Write(data, 0, data.Length);
+            _binary.Write(data, start, length ?? data.Length);
             _root.BufferViews.Add(new GltfBufferView
             {
                 Buffer = 0,
                 ByteOffset = offset,
-                ByteLength = data.Length,
+                ByteLength = length ?? data.Length,
                 // KHR_draco_mesh_compression forbids target on the compressed bufferView;
                 // callers signal that by passing target <= 0.
                 Target = target > 0 ? (int?)target : null
@@ -103,6 +116,13 @@ namespace GltfExporter.Shared
         {
             var enc = DracoNative.Encode(positions, normals, uvs, indices, compressionLevel);
 
+            return AddEncoded(enc, positions.Length / 3, positionsMin, positionsMax,
+                normals?.Length / 3 ?? 0, uvs?.Length / 2 ?? 0, indices.Length, material);
+        }
+
+        internal GltfPrimitive AddEncoded(DracoEncodedPrimitive enc, int vertices, float[] positionsMin,
+            float[] positionsMax, int normals, int uvs, int indices, int? material)
+        {
             var bvIndex = WriteBufferView(enc.EncodedBytes, target: 0, alignment: 4);
 
             var dracoAttrs = new Dictionary<string, int>();
@@ -111,21 +131,21 @@ namespace GltfExporter.Shared
             var prim = new GltfPrimitive
             {
                 Material = material,
-                Indices = AddShadowAccessor(indices.Length, GltfComponentType.UnsignedInt, "SCALAR", null, null)
+                Indices = AddShadowAccessor(indices, GltfComponentType.UnsignedInt, "SCALAR", null, null)
             };
             prim.Attributes["POSITION"] = AddShadowAccessor(
-                positions.Length / 3, GltfComponentType.Float, "VEC3", positionsMin, positionsMax);
+                vertices, GltfComponentType.Float, "VEC3", positionsMin, positionsMax);
 
-            if (normals != null && normals.Length > 0 && enc.NormalAttrId >= 0)
+            if (normals > 0 && enc.NormalAttrId >= 0)
             {
                 prim.Attributes["NORMAL"] = AddShadowAccessor(
-                    normals.Length / 3, GltfComponentType.Float, "VEC3", null, null);
+                    normals, GltfComponentType.Float, "VEC3", null, null);
                 dracoAttrs["NORMAL"] = enc.NormalAttrId;
             }
-            if (uvs != null && uvs.Length > 0 && enc.UvAttrId >= 0)
+            if (uvs > 0 && enc.UvAttrId >= 0)
             {
                 prim.Attributes["TEXCOORD_0"] = AddShadowAccessor(
-                    uvs.Length / 2, GltfComponentType.Float, "VEC2", null, null);
+                    uvs, GltfComponentType.Float, "VEC2", null, null);
                 dracoAttrs["TEXCOORD_0"] = enc.UvAttrId;
             }
 
@@ -181,38 +201,31 @@ namespace GltfExporter.Shared
                 _root.Scenes.Add(rootScene);
             }
 
-            var json = JsonConvert.SerializeObject(_root, new JsonSerializerSettings
-            {
-                NullValueHandling = NullValueHandling.Ignore
-            });
-            var jsonBytes = System.Text.Encoding.UTF8.GetBytes(json);
-            // Pad JSON to 4 bytes with spaces.
-            var jsonPad = (4 - jsonBytes.Length % 4) % 4;
-            if (jsonPad > 0)
-            {
-                var padded = new byte[jsonBytes.Length + jsonPad];
-                System.Buffer.BlockCopy(jsonBytes, 0, padded, 0, jsonBytes.Length);
-                for (int i = 0; i < jsonPad; i++) padded[jsonBytes.Length + i] = 0x20;
-                jsonBytes = padded;
-            }
-
-            var binBytes = _binary.ToArray();
-            var totalLength = 12 + 8 + jsonBytes.Length + 8 + binBytes.Length;
-
             using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write))
             using (var bw = new BinaryWriter(fs))
             {
                 bw.Write(0x46546C67u);        // "glTF"
                 bw.Write(2u);                  // version
-                bw.Write((uint)totalLength);
-
-                bw.Write((uint)jsonBytes.Length);
-                bw.Write(0x4E4F534Au);         // "JSON"
-                bw.Write(jsonBytes);
-
-                bw.Write((uint)binBytes.Length);
-                bw.Write(0x004E4942u);         // "BIN\0"
-                bw.Write(binBytes);
+                bw.Write(0u); // Patch both lengths after streaming the JSON without a UTF-16 copy.
+                bw.Write(0u);
+                bw.Write(0x4E4F534Au);
+                using (var text = new StreamWriter(fs, new System.Text.UTF8Encoding(false), 32768, true))
+                {
+                    var serializer = JsonSerializer.CreateDefault(new JsonSerializerSettings
+                    {
+                        NullValueHandling = NullValueHandling.Ignore
+                    });
+                    serializer.Serialize(text, _root);
+                }
+                while (fs.Position % 4 != 0) bw.Write((byte)0x20);
+                var jsonLength = checked((uint)(fs.Position - 20));
+                bw.Write(checked((uint)_binary.Length));
+                bw.Write(0x004E4942u);
+                _binary.WriteTo(fs);
+                var total = checked((uint)fs.Position);
+                fs.Position = 8;
+                bw.Write(total);
+                bw.Write(jsonLength);
             }
         }
 

@@ -148,6 +148,8 @@
   <ItemGroup>
     <Compile Include="Application.cs" />
     <Compile Include="Commands\ExportGlbCommand.cs" />
+    <Compile Include="..\..\PluginUI\LargeModelDialog.cs" Link="UI\LargeModelDialog.cs" />
+    <Compile Include="..\Core\RevitBatchWriter.cs" Link="Core\RevitBatchWriter.cs" />
     <Compile Include="..\Adapters\RevitExportContext.cs" Link="Adapters\RevitExportContext.cs" />
     <Compile Include="..\Adapters\RevitApiVersion.cs" Link="Adapters\RevitApiVersion.cs" />
     <Compile Include="..\Adapters\RevitPropertyCollector.cs" Link="Adapters\RevitPropertyCollector.cs" />
